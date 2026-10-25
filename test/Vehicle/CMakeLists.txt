@@ -72,6 +72,8 @@ target_sources(
         VehicleAirborneTest.h
         VehicleDistanceSensorFactGroupTest.cc
         VehicleDistanceSensorFactGroupTest.h
+        VehicleEstimatorStatusFactGroupTest.cc
+        VehicleEstimatorStatusFactGroupTest.h
         VehicleFactGroupTest.cc
         VehicleFactGroupTest.h
         VehicleFirmwareUpdateTest.cc
@@ -134,6 +136,7 @@ add_qgc_test(StandardModesTest LABELS Integration Vehicle)
 add_qgc_test(TrajectoryPointsTest LABELS Unit Vehicle)
 add_qgc_test(VehicleAirborneTest LABELS Integration Vehicle)
 add_qgc_test(VehicleDistanceSensorFactGroupTest LABELS Integration Vehicle)
+add_qgc_test(VehicleEstimatorStatusFactGroupTest LABELS Unit Vehicle)
 add_qgc_test(VehicleFactGroupTest LABELS Integration Vehicle)
 add_qgc_test(VehicleFirmwareUpdateTest LABELS Integration Vehicle)
 add_qgc_test(VehicleGPSFactGroupTest LABELS Unit GPS)
