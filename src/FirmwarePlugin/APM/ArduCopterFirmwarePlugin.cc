@@ -1,4 +1,5 @@
 #include "ArduCopterFirmwarePlugin.h"
+#include "MAVLinkLib.h"
 #include "ParameterManager.h"
 #include "Vehicle.h"
 
@@ -177,6 +178,19 @@ int ArduCopterFirmwarePlugin::remapParamNameHigestMinorVersionNumber(int majorVe
 bool ArduCopterFirmwarePlugin::multiRotorXConfig(Vehicle *vehicle) const
 {
     return (vehicle->parameterManager()->getParameter(ParameterManager::defaultComponentId, "FRAME")->rawValue().toInt() != 0);
+}
+
+bool ArduCopterFirmwarePlugin::adjustIncomingMavlinkMessage(Vehicle *vehicle, mavlink_message_t *message)
+{
+    // alt_error is setpoint minus current altitude, but Copter 4.7.0 through 4.7.3 sent current minus setpoint.
+    // Other components of the vehicle are not running the firmware whose version is checked.
+    if ((message->msgid == MAVLINK_MSG_ID_NAV_CONTROLLER_OUTPUT) && vehicle &&
+        (message->compid == vehicle->defaultComponentId()) &&
+        (versionCompare(vehicle, 4, 7, 0) >= 0) && (versionCompare(vehicle, 4, 7, 4) < 0)) {
+        _negateNavControllerOutputAltError(message);
+    }
+
+    return APMFirmwarePlugin::adjustIncomingMavlinkMessage(vehicle, message);
 }
 
 QString ArduCopterFirmwarePlugin::pauseFlightMode() const
