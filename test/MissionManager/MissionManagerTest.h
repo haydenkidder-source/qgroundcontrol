@@ -16,6 +16,8 @@ private slots:
     void _testErrorAckFailureStrings();
     void _testUploadRecovery_data();
     void _testUploadRecovery();
+    void _testInvalidSequenceAfterResend_data();
+    void _testInvalidSequenceAfterResend();
 
 private:
     void _roundTripItems(MockLinkMissionItemHandler::FailureMode_t failureMode, MAV_MISSION_RESULT failureAckResult,
