@@ -30,7 +30,7 @@ public:
     int32_t getMessageRate(uint8_t compId, uint16_t msgId);
 
     /// Sends MAV_CMD_SET_MESSAGE_INTERVAL to update the rate for the given message id,
-    /// then requests MESSAGE_INTERVAL on ack to confirm the new rate.
+    /// then requests MESSAGE_INTERVAL after an accepted ACK to confirm the new rate.
     void setMessageRate(uint8_t compId, uint16_t msgId, int32_t rate);
 
     /// Decode a MESSAGE_INTERVAL message and update the cache, emitting a change
@@ -44,7 +44,6 @@ private:
     using MavCompMsgId = std::pair<uint8_t /* compId */, uint16_t /* msgId */>;
 
     static void _requestMessageIntervalResultHandler(void* resultHandlerData, MAV_RESULT result, RequestMessageResultHandlerFailureCode_t failureCode, const mavlink_message_t& message);
-    static void _setMessageRateCommandResultHandler(void* resultHandlerData, int compId, const mavlink_command_ack_t& ack, MavCmdResultFailureCode_t failureCode);
 
     void _requestMessageInterval(uint8_t compId, uint16_t msgId);
 

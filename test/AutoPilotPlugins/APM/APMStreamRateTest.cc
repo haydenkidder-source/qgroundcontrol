@@ -1,13 +1,49 @@
 #include "APMStreamRateTest.h"
 
-#include <QtCore/QElapsedTimer>
-#include <QtCore/QRegularExpression>
+#include <chrono>
 
-#include "Fixtures/RAIIFixtures.h"
+#include <QtCore/QRegularExpression>
+#include <QtCore/QTimer>
+#include <QtTest/QSignalSpy>
+
+#include "APMFirmwarePlugin.h"
 #include "MAVLinkLib.h"
 #include "MAVLinkProtocol.h"
 #include "MockLink.h"
 #include "Vehicle.h"
+#include "VehicleLinkManager.h"
+
+void APMStreamRateTest::_testBackoffSchedule()
+{
+    APMFirmwarePluginInstanceData::StreamRateRecovery stream;
+    auto now = APMFirmwarePluginInstanceData::StreamRateRecovery::Clock::time_point{};
+    stream.reset(now);
+
+    for (const int delay : {10, 20, 40, 60, 60}) {
+        now += std::chrono::seconds(delay);
+        QVERIFY(!stream.retryIfStale(now - std::chrono::milliseconds(1), false));
+        QVERIFY(stream.retryIfStale(now, false));
+    }
+}
+
+void APMStreamRateTest::_testBackoffPausesDuringCommLoss()
+{
+    using namespace std::chrono_literals;
+    APMFirmwarePluginInstanceData::StreamRateRecovery stream;
+    const auto start = APMFirmwarePluginInstanceData::StreamRateRecovery::Clock::time_point{};
+    stream.reset(start);
+    QVERIFY(stream.retryIfStale(start + 10s, false));
+    const auto deadline = stream.nextRetry;
+
+    QVERIFY(!stream.retryIfStale(start + 30s, true));
+    QVERIFY(!stream.retryIfStale(start + 120s, true));
+    QCOMPARE(stream.consecutiveAttempts, std::size_t{1});
+    QVERIFY(stream.nextRetry == deadline);
+
+    QVERIFY(stream.retryIfStale(start + 120s, false));
+    QCOMPARE(stream.consecutiveAttempts, std::size_t{2});
+    QVERIFY(stream.nextRetry == start + 160s);
+}
 
 void APMStreamRateTest::_testBackoffAndRecovery_data()
 {
@@ -22,67 +58,34 @@ void APMStreamRateTest::_testBackoffAndRecovery()
     QVERIFY(_vehicle);
     QVERIFY(_mockLink);
 
-    // Finish command retries before the next stream retry; neither ACKs nor telemetry can get through.
-    TestFixtures::MavCommandAckTimeoutFixture shortAckTimeout(50);
-    ignoreLogMessage("Vehicle.MavCommandQueue", QtWarningMsg,
-                     QRegularExpression("Giving up sending command after max retries: MAV_CMD_SET_MESSAGE_INTERVAL"));
-    // Deliver traffic already queued by the worker so no late heartbeat starts discovery after this snapshot.
+    QTRY_VERIFY_WITH_TIMEOUT(!_vehicle->isMavCommandPending(MAV_COMP_ID_AUTOPILOT1, MAV_CMD_SET_MESSAGE_INTERVAL),
+                             TestTimeout::mediumMs());
+    _vehicle->vehicleLinkManager()->setCommunicationLostEnabled(false);
     simulateCommLoss(true);
-    const bool gimbalRequestPending = _vehicle->isMavCommandPending(MAV_COMP_ID_AUTOPILOT1, MAV_CMD_REQUEST_MESSAGE);
-    if (gimbalRequestPending) {
-        // Discovery starts on a heartbeat after initialConnectComplete. Cutting off its reply deliberately
-        // exhausts retries; entries sent before shortAckTimeout retain their original ACK timeout.
+    if (_vehicle->isMavCommandPending(MAV_COMP_ID_AUTOPILOT1, MAV_CMD_REQUEST_MESSAGE)) {
         expectLogMessage(
             "Vehicle.MavCommandQueue", QtWarningMsg,
             QRegularExpression(QStringLiteral("^\"Giving up sending command after max retries: "
                                               "MAV_CMD_REQUEST_MESSAGE message: GIMBAL_MANAGER_INFORMATION\"$")));
-    }
-
-    QElapsedTimer elapsed;
-    elapsed.start();
-    QList<qint64> attempts;
-    mavlink_message_t receiveBuffer{};
-    mavlink_status_t receiveStatus{};
-    QObject observer;
-    connect(_mockLink, &MockLink::writeBytesQueuedSignal, &observer, [&](const QByteArray& bytes) {
-        for (const char byte : bytes) {
-            mavlink_message_t message{};
-            mavlink_status_t status{};
-            if (mavlink_frame_char_buffer(&receiveBuffer, &receiveStatus, static_cast<uint8_t>(byte), &message,
-                                          &status) != MAVLINK_FRAMING_OK ||
-                message.msgid != MAVLINK_MSG_ID_COMMAND_LONG) {
-                continue;
-            }
-            mavlink_command_long_t command{};
-            mavlink_msg_command_long_decode(&message, &command);
-            // MAV_CMD_SET_MESSAGE_INTERVAL is excluded from MavCommandQueue's retry list (see
-            // MavCommandQueue::_shouldRetry()), so it is only ever sent once per initializeStreamRates()
-            // call; no confirmation-based de-duplication is needed to count one entry per attempt.
-            if (command.command == MAV_CMD_SET_MESSAGE_INTERVAL && command.param1 == MAVLINK_MSG_ID_HOME_POSITION) {
-                attempts.append(elapsed.elapsed());
-            }
-        }
-    });
-
-    if (gimbalRequestPending) {
         QTRY_VERIFY_WITH_TIMEOUT(!_vehicle->isMavCommandPending(MAV_COMP_ID_AUTOPILOT1, MAV_CMD_REQUEST_MESSAGE),
                                  TestTimeout::mediumMs());
         verifyExpectedLogMessage();
     }
 
-    // No incoming messages are needed to drive retries. Test-mode intervals are one tenth of production.
-    QTRY_VERIFY_WITH_TIMEOUT(attempts.size() >= 5, TestTimeout::longMs());
-    QCOMPARE(attempts.size(), 5);
-    const QList<qint64> expectedIntervals{2000, 4000, 6000, 6000};
-    for (qsizetype i = 0; i < expectedIntervals.size(); ++i) {
-        const qint64 interval = attempts[i + 1] - attempts[i];
-        // Allow event-loop scheduling jitter, while rejecting both flat retries and an uncapped 8-second interval.
-        QVERIFY2(qAbs(interval - expectedIntervals[i]) < 750,
-                 qPrintable(QStringLiteral("Retry interval %1: expected %2 ms, got %3 ms")
-                                .arg(i)
-                                .arg(expectedIntervals[i])
-                                .arg(interval)));
+    auto* instanceData = qobject_cast<APMFirmwarePluginInstanceData*>(_vehicle->firmwarePluginInstanceData());
+    QVERIFY(instanceData);
+    using Clock = APMFirmwarePluginInstanceData::StreamRateRecovery::Clock;
+    auto now = Clock::now() - std::chrono::seconds(70);
+    instanceData->batteryStream.reset(now);
+    instanceData->homeStream.reset(now);
+    for (const int delay : {10, 20, 40}) {
+        now += std::chrono::seconds(delay);
+        QVERIFY(instanceData->batteryStream.retryIfStale(now, false));
+        QVERIFY(instanceData->homeStream.retryIfStale(now, false));
     }
+    auto& recoveredStream = batteryRecovery ? instanceData->batteryStream : instanceData->homeStream;
+    auto& staleStream = batteryRecovery ? instanceData->homeStream : instanceData->batteryStream;
+    const auto staleDeadline = staleStream.nextRetry;
 
     // Inject exactly one real recovery message through the protocol while MockLink's streams stay silent.
     mavlink_message_t recovery{};
@@ -103,14 +106,49 @@ void APMStreamRateTest::_testBackoffAndRecovery()
     }
     uint8_t buffer[MAVLINK_MAX_PACKET_LEN]{};
     const int length = mavlink_msg_to_send_buffer(buffer, &recovery);
-    MAVLinkProtocol::instance()->receiveBytes(_mockLink, QByteArray(reinterpret_cast<const char*>(buffer), length));
+    const QByteArray recoveryFrame(reinterpret_cast<const char*>(buffer), length);
+    MAVLinkProtocol::instance()->receiveBytes(_mockLink, recoveryFrame);
 
-    // The other stream is still stale: either recovery message must restore the base retry interval.
-    QTRY_VERIFY_WITH_TIMEOUT(attempts.size() >= 6, TestTimeout::mediumMs());
-    QCOMPARE(attempts.size(), 6);
-    const qint64 recoveryInterval = attempts[5] - attempts[4];
-    QVERIFY2(qAbs(recoveryInterval - 1000) < 750,
-             qPrintable(QStringLiteral("Recovery retry interval: expected 1000 ms, got %1 ms").arg(recoveryInterval)));
+    QCOMPARE(recoveredStream.consecutiveAttempts, std::size_t{0});
+    QCOMPARE(staleStream.consecutiveAttempts, std::size_t{3});
+    QVERIFY(staleStream.nextRetry == staleDeadline);
+
+    auto* linkManager = _vehicle->vehicleLinkManager();
+    linkManager->setCommunicationLostEnabled(true);
+    QTRY_VERIFY_WITH_TIMEOUT(linkManager->communicationLost(), TestTimeout::mediumMs());
+    _mockLink->clearReceivedMavCommandCounts();
+    const auto dueDuringLoss = Clock::now();
+    staleStream.nextRetry = dueDuringLoss;
+    auto* watchdog = instanceData->findChild<QTimer*>();
+    QVERIFY(watchdog);
+    QSignalSpy watchdogTick(watchdog, &QTimer::timeout);
+    QVERIFY(watchdogTick.wait(TestTimeout::shortMs()));
+    QVERIFY(staleStream.nextRetry == dueDuringLoss);
+    QCOMPARE(_mockLink->receivedMavCommandCount(MAV_CMD_SET_MESSAGE_INTERVAL), 0);
+
+    MAVLinkProtocol::instance()->receiveBytes(_mockLink, recoveryFrame);
+    QVERIFY(!linkManager->communicationLost());
+    linkManager->setCommunicationLostEnabled(false);
+    QTRY_COMPARE_WITH_TIMEOUT(_mockLink->receivedMavCommandCount(MAV_CMD_SET_MESSAGE_INTERVAL), 1,
+                              TestTimeout::shortMs());
+    mavlink_message_t outgoing{};
+    QVERIFY(_mockLink->lastReceivedMavlinkMessage(MAVLINK_MSG_ID_COMMAND_LONG, outgoing));
+    mavlink_command_long_t command{};
+    mavlink_msg_command_long_decode(&outgoing, &command);
+    QCOMPARE(command.command, MAV_CMD_SET_MESSAGE_INTERVAL);
+    QCOMPARE(command.param1, static_cast<float>(MAVLINK_MSG_ID_HOME_POSITION));
+
+    _mockLink->waitForWorkerIdle();
+    _mockLink->setCommLost(false);
+    _mockLink->sendUnexpectedCommandAck(MAV_CMD_SET_MESSAGE_INTERVAL, MAV_RESULT_ACCEPTED);
+    _mockLink->setCommLost(true);
+    QTRY_COMPARE_WITH_TIMEOUT(_mockLink->receivedMavCommandCount(MAV_CMD_SET_MESSAGE_INTERVAL), 2,
+                              TestTimeout::shortMs());
+    QVERIFY(_mockLink->lastReceivedMavlinkMessage(MAVLINK_MSG_ID_COMMAND_LONG, outgoing));
+    mavlink_msg_command_long_decode(&outgoing, &command);
+    QCOMPARE(command.command, MAV_CMD_SET_MESSAGE_INTERVAL);
+    QCOMPARE(command.param1, static_cast<float>(MAVLINK_MSG_ID_EXTENDED_SYS_STATE));
+    QCOMPARE(recoveredStream.consecutiveAttempts, std::size_t{0});
 }
 
 UT_REGISTER_TEST(APMStreamRateTest, TestLabel::Integration, TestLabel::Vehicle)

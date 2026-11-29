@@ -1,18 +1,10 @@
 #include "MAVLinkStreamConfig.h"
+
 #include "MAVLinkLib.h"
-#include "QGCLoggingCategory.h"
 
-QGC_LOGGING_CATEGORY(MAVLinkStreamConfigLog, "MAVLink.MAVLinkStreamConfig")
-
-MAVLinkStreamConfig::MAVLinkStreamConfig(const SetMessageIntervalCb &messageIntervalCb)
+MAVLinkStreamConfig::MAVLinkStreamConfig(const SetMessageIntervalCb& messageIntervalCb)
     : _messageIntervalCb(messageIntervalCb)
 {
-    // qCDebug(MAVLinkStreamConfigLog) << Q_FUNC_INFO << this;
-}
-
-MAVLinkStreamConfig::~MAVLinkStreamConfig()
-{
-    // qCDebug(MAVLinkStreamConfigLog) << Q_FUNC_INFO << this;
 }
 
 void MAVLinkStreamConfig::setHighRateRateAndAttitude()
@@ -49,27 +41,35 @@ void MAVLinkStreamConfig::setHighRateAltAirspeed()
     setNextState(State::Configuring);
 }
 
-void MAVLinkStreamConfig::gotSetMessageIntervalAck()
+void MAVLinkStreamConfig::_handleTuningResult(int id, const mavlink_command_ack_t& ack,
+                                              MavCmdResultFailureCode_t failureCode, bool sent)
 {
-    switch (_state) {
-    case State::Configuring:
-        nextDesiredRate();
-        break;
-    case State::RestoringDefaults:
-        restoreNextDefault();
-        break;
-    default:
-        break;
+    if (sent) {
+        _changedIds.append(id);
     }
+
+    if (failureCode == MavCmdResultFailureVehicleDestroyed) {
+        _restorePending = !_changedIds.isEmpty();
+        _state = _nextState = State::Idle;
+        return;
+    }
+
+    if (ack.result != MAV_RESULT_ACCEPTED || failureCode != MavCmdResultCommandResultOnly) {
+        _desiredRates.clear();
+        _nextDesiredRates.clear();
+        _nextState = State::Idle;
+        _beginRestore(false);
+        return;
+    }
+
+    nextDesiredRate();
 }
 
 void MAVLinkStreamConfig::setNextState(State state)
 {
     _nextState = state;
     if (_state == State::Idle) {
-        // first restore defaults no matter what the next state is
-        _state = State::RestoringDefaults;
-        restoreNextDefault();
+        _beginRestore(true);
     }
 }
 
@@ -77,8 +77,7 @@ void MAVLinkStreamConfig::nextDesiredRate()
 {
     if (_nextState != State::Idle) { // allow state to be interrupted by a new request
         _desiredRates.clear();
-        _state = State::RestoringDefaults;
-        restoreNextDefault();
+        _beginRestore(true);
         return;
     }
 
@@ -87,10 +86,10 @@ void MAVLinkStreamConfig::nextDesiredRate()
         return;
     }
 
-    const DesiredStreamRate &rate = _desiredRates.last();
-    _changedIds.push_back(rate.messageId);
-    _messageIntervalCb(rate.messageId, rate.rate);
-    _desiredRates.pop_back();
+    const DesiredStreamRate rate = _desiredRates.takeLast();
+    _messageIntervalCb(rate.messageId, rate.rate, true,
+                       [this, id = rate.messageId](const mavlink_command_ack_t& ack, MavCmdResultFailureCode_t failure,
+                                                   bool sent) { _handleTuningResult(id, ack, failure, sent); });
 }
 
 void MAVLinkStreamConfig::restoreDefaults()
@@ -98,28 +97,46 @@ void MAVLinkStreamConfig::restoreDefaults()
     setNextState(State::RestoringDefaults);
 }
 
-void MAVLinkStreamConfig::restoreNextDefault()
+void MAVLinkStreamConfig::retryPendingRestores()
 {
-    if (_changedIds.empty()) {
-        // do we have a pending request?
-        switch (_nextState) {
-        case State::Configuring:
-            _state = _nextState;
-            _desiredRates = _nextDesiredRates;
-            _nextDesiredRates.clear();
-            _nextState = State::Idle;
+    if (_restorePending && _state == State::Idle) {
+        _beginRestore(false);
+    }
+}
+
+void MAVLinkStreamConfig::_beginRestore(bool showError)
+{
+    _state = State::RestoringDefaults;
+    _showRestoreError = showError;
+    // Each opportunity gets one attempt per ID, even if a result handler runs inline.
+    _remainingRestores = _changedIds;
+    _restoreNextDefault();
+}
+
+void MAVLinkStreamConfig::_restoreNextDefault()
+{
+    if (_remainingRestores.isEmpty()) {
+        _restorePending = !_changedIds.isEmpty();
+        const State next = _nextState;
+        _state = _nextState = State::Idle;
+        if (!_restorePending && next == State::Configuring) {
+            _state = State::Configuring;
+            _desiredRates.swap(_nextDesiredRates);
             nextDesiredRate();
-            break;
-        case State::RestoringDefaults:
-        case State::Idle:
-            _nextState = State::Idle; // nothing to do, we just finished restoring
-            _state = State::Idle;
-            break;
         }
         return;
     }
 
-    const int id = _changedIds.last();
-    _messageIntervalCb(id, 0); // restore the default rate
-    _changedIds.pop_back();
+    const int id = _remainingRestores.takeLast();
+    _messageIntervalCb(id, 0, _showRestoreError,
+                       [this, id](const mavlink_command_ack_t& ack, MavCmdResultFailureCode_t failure, bool) {
+                           if (ack.result == MAV_RESULT_ACCEPTED && failure == MavCmdResultCommandResultOnly) {
+                               _changedIds.removeOne(id);
+                           }
+                           if (failure == MavCmdResultFailureVehicleDestroyed) {
+                               _remainingRestores.clear();
+                               _nextState = State::Idle;
+                           }
+                           _restoreNextDefault();
+                       });
 }

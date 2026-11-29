@@ -307,6 +307,8 @@ void RequestMessageCoordinator::_cmdResultHandler(void* resultHandlerData_, [[ma
         case MavCmdResultFailureDuplicateCommand:
             requestMessageFailureCode = RequestMessageFailureDuplicate;
             break;
+        default:
+            break;
         }
 
         coordinator->_removeInfo(info->compId, info->msgId);

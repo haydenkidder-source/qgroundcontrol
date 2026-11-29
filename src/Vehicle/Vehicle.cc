@@ -114,8 +114,6 @@ Vehicle::Vehicle(LinkInterface* link, quint32 vehicleId, int defaultComponentId,
     , _trajectoryPoints(new TrajectoryPoints(this, this))
     , _cameraTriggerPoints(std::make_unique<QmlObjectListModel>(this))
     , _orbitMapCircle(std::make_unique<QGCMapCircle>(this))
-    , _mavlinkStreamConfig(std::make_unique<MAVLinkStreamConfig>(
-          std::bind(&Vehicle::_setMessageInterval, this, std::placeholders::_1, std::placeholders::_2)))
     , _vehicleFactGroup(this)
 {
     connect(MultiVehicleManager::instance(), &MultiVehicleManager::activeVehicleChanged, this, &Vehicle::_activeVehicleChanged);
@@ -198,7 +196,6 @@ Vehicle::Vehicle(MAV_AUTOPILOT              firmwareType,
     , _trajectoryPoints                 (new TrajectoryPoints(this, this))
     , _cameraTriggerPoints              (std::make_unique<QmlObjectListModel>(this))
     , _orbitMapCircle                   (std::make_unique<QGCMapCircle>(this))
-    , _mavlinkStreamConfig              (std::make_unique<MAVLinkStreamConfig>(std::bind(&Vehicle::_setMessageInterval, this, std::placeholders::_1, std::placeholders::_2)))
     , _vehicleFactGroup                 (this)
 {
     // This will also set the settings based firmware/vehicle types. So it needs to happen first.
@@ -269,6 +266,11 @@ void Vehicle::_commonInit(LinkInterface* link)
     // (e.g. VehicleLinkManager::_addLink() → _updatePrimaryLink → sendMavCommand).
     _mavCmdQueue = new MavCommandQueue(this);
     connect(_mavCmdQueue, &MavCommandQueue::commandResult, this, &Vehicle::mavCommandResult);
+    _mavlinkStreamConfig = std::make_unique<MAVLinkStreamConfig>(
+        [this](int messageId, int intervalUs, bool showError, MessageIntervalResultHandler resultHandler) {
+            _mavCmdQueue->setMessageInterval(defaultComponentId(), messageId, intervalUs, showError,
+                                             std::move(resultHandler));
+        });
     _reqMsgCoord = new RequestMessageCoordinator(this, _mavCmdQueue);
     _messageIntervalManager = new MessageIntervalManager(this, _mavCmdQueue, _reqMsgCoord);
     connect(_messageIntervalManager, &MessageIntervalManager::mavlinkMsgIntervalsChanged,
@@ -277,6 +279,13 @@ void Vehicle::_commonInit(LinkInterface* link)
     connect(this, &Vehicle::coordinateChanged, _terrainQueryCoordinator, &TerrainQueryCoordinator::updateAltAboveTerrain);
 
     _vehicleLinkManager = new VehicleLinkManager(this);
+    connect(_vehicleLinkManager, &VehicleLinkManager::communicationLostChanged, _mavCmdQueue, [this](bool lost) {
+        if (lost) {
+            _mavCmdQueue->cancelMessageIntervals();
+        } else {
+            _mavlinkStreamConfig->retryPendingRestores();
+        }
+    });
     if (link) {
         _vehicleLinkManager->_addLink(link);
     }
@@ -393,7 +402,7 @@ Vehicle::~Vehicle()
 {
     qCDebug(VehicleLog) << "~Vehicle" << this;
 
-    // Stop all timers and disconnect their signals to prevent any callbacks during destruction.
+    // Stop timers and complete interval requests while their owners are still alive.
     // Even though _stopCommandProcessing() should have been called earlier via VehicleLinkManager,
     // we do it again here defensively in case the vehicle is destroyed without going through
     // the normal link removal path (e.g., in unit tests).
@@ -477,9 +486,7 @@ void Vehicle::_stopCommandProcessing()
     // A replacement with the same sysid must not attach its link to this retiring vehicle.
     disconnect(MAVLinkProtocol::instance(), &MAVLinkProtocol::messageReceived, this, &Vehicle::_mavlinkMessageReceived);
 
-    // Stop timers AND disconnect their signals to prevent any pending callbacks
-    // from being delivered after this point. This is critical during vehicle destruction
-    // where a queued callback could access a partially-destroyed vehicle.
+    // Complete interval requests before their owners are destroyed and stop asynchronous command processing.
     if (_mavCmdQueue) {
         _mavCmdQueue->stop();
     }
@@ -663,9 +670,14 @@ void Vehicle::_mavlinkMessageReceived(LinkInterface* link, mavlink_message_t mes
     case MAVLINK_MSG_ID_EXTENDED_SYS_STATE:
         _handleExtendedSysState(message);
         break;
-    case MAVLINK_MSG_ID_COMMAND_ACK:
+    case MAVLINK_MSG_ID_COMMAND_ACK: {
+        const QPointer guard(this);
         _handleCommandAck(message);
+        if (!guard) {
+            return;
+        }
         break;
+    }
     case MAVLINK_MSG_ID_LOGGING_DATA:
         _handleMavlinkLoggingData(message);
         break;
@@ -2201,6 +2213,11 @@ void Vehicle::sendMavCommand(int compId, MAV_CMD command, bool showError, float 
     _mavCmdQueue->sendCommand(compId, command, showError, param1, param2, param3, param4, param5, param6, param7);
 }
 
+void Vehicle::setMessageInterval(int compId, int messageId, float intervalUs, MessageIntervalPriority priority)
+{
+    _mavCmdQueue->setMessageInterval(compId, messageId, intervalUs, false, {}, priority);
+}
+
 void Vehicle::sendMavCommandDelayed(int compId, MAV_CMD command, bool showError, int milliseconds, float param1, float param2, float param3, float param4, float param5, float param6, float param7)
 {
     _mavCmdQueue->sendCommandDelayed(compId, command, showError, milliseconds, param1, param2, param3, param4, param5, param6, param7);
@@ -2298,11 +2315,6 @@ void Vehicle::_handleCommandAck(mavlink_message_t& message)
 
     // Delegate queue-matching + user callbacks to MavCommandQueue.
     _mavCmdQueue->handleCommandAck(message, ack);
-
-    // Advance PID tuning setup/teardown.
-    if (ack.command == MAV_CMD_SET_MESSAGE_INTERVAL) {
-        _mavlinkStreamConfig->gotSetMessageIntervalAck();
-    }
 }
 
 void Vehicle::requestMessage(RequestMessageResultHandler resultHandler, void* resultHandlerData, int compId, int messageId, float param1, float param2, float param3, float param4, float param5)
@@ -2361,6 +2373,8 @@ void Vehicle::_rebootCommandResultHandler(void* resultHandlerData, int /*compId*
             break;
         case MavCmdResultFailureDuplicateCommand:
             qCDebug(VehicleLog) << "MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN failed: duplicate command";
+            break;
+        default:
             break;
         }
         QGC::showAppMessage(tr("Vehicle reboot failed."));
@@ -2871,15 +2885,6 @@ void Vehicle::setPIDTuningTelemetryMode(PIDTuningTelemetryMode mode)
         }
         break;
     }
-}
-
-void Vehicle::_setMessageInterval(int messageId, int rate)
-{
-    sendMavCommand(defaultComponentId(),
-                   MAV_CMD_SET_MESSAGE_INTERVAL,
-                   true,                        // show error
-                   messageId,
-                   rate);
 }
 
 QString Vehicle::_formatMavCommand(MAV_CMD command, float param1)

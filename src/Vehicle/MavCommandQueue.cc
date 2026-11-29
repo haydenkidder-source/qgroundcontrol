@@ -1,5 +1,8 @@
 #include "MavCommandQueue.h"
 
+#include <utility>
+
+#include <QtCore/QPointer>
 #include <QtCore/QTimer>
 
 #include "AppMessages.h"
@@ -9,6 +12,7 @@
 #include "MAVLinkProtocol.h"
 #include "MissionCommandTree.h"
 #include "QGCLoggingCategory.h"
+#include "QGCMAVLink.h"
 #include "Vehicle.h"
 #include "VehicleLinkManager.h"
 
@@ -38,11 +42,15 @@ MavCommandQueue::~MavCommandQueue()
 
 void MavCommandQueue::stop()
 {
+    if (_stopped) {
+        return;
+    }
     qCDebug(MavCommandQueueLog) << "stop - clearing pending commands and halting response timer";
     _stopped = true;
     _responseCheckTimer.stop();
     _responseCheckTimer.disconnect();
-    _list.clear();
+    _intervalComponents.clear();
+    _cancelIntervals(MavCmdResultFailureVehicleDestroyed);
 }
 
 void MavCommandQueue::sendCommand(int compId, MAV_CMD command, bool showError, float param1, float param2, float param3, float param4, float param5, float param6, float param7)
@@ -94,6 +102,13 @@ void MavCommandQueue::sendCommandIntWithHandler(const MavCmdAckHandlerInfo_t* ac
                command,
                frame,
                param1, param2, param3, param4, param5, param6, param7);
+}
+
+void MavCommandQueue::setMessageInterval(int compId, int messageId, float intervalUs, bool showError,
+                                         MessageIntervalResultHandler resultHandler, MessageIntervalPriority priority)
+{
+    sendWorker(false, showError, nullptr, compId, MAV_CMD_SET_MESSAGE_INTERVAL, MAV_FRAME_GLOBAL,
+               static_cast<float>(messageId), intervalUs, 0, 0, 0, 0, 0, std::move(resultHandler), priority);
 }
 
 namespace {
@@ -277,7 +292,6 @@ bool MavCommandQueue::_canBeDuplicated(MAV_CMD command)
     // MOTOR_TEST in ardusub is a case where we need a constant stream of commands so it doesn't time out.
     switch (command) {
     case MAV_CMD_DO_MOTOR_TEST:
-    case MAV_CMD_SET_MESSAGE_INTERVAL:
         return true;
     default:
         return false;
@@ -300,12 +314,13 @@ QString MavCommandQueue::_formatCommand(MAV_CMD command, float param1)
     return commandStr;
 }
 
-void MavCommandQueue::sendWorker(bool commandInt, bool showError,
-                                 const MavCmdAckHandlerInfo_t* ackHandlerInfo,
-                                 int targetCompId, MAV_CMD command, MAV_FRAME frame,
-                                 float param1, float param2, float param3, float param4, double param5, double param6, float param7)
+void MavCommandQueue::sendWorker(bool commandInt, bool showError, const MavCmdAckHandlerInfo_t* ackHandlerInfo,
+                                 int targetCompId, MAV_CMD command, MAV_FRAME frame, float param1, float param2,
+                                 float param3, float param4, double param5, double param6, float param7,
+                                 MessageIntervalResultHandler intervalResultHandler, MessageIntervalPriority priority)
 {
-    if (_stopped) {
+    const bool isIntervalCommand = command == MAV_CMD_SET_MESSAGE_INTERVAL;
+    if (_stopped && !isIntervalCommand) {
         return;
     }
 
@@ -313,7 +328,8 @@ void MavCommandQueue::sendWorker(bool commandInt, bool showError,
     // which this code can't handle.
     // We also can't send the majority of commands again if we are already waiting for a response from that same command. If we did that we would not be able to discern
     // which ack was associated with which command.
-    if ((targetCompId == MAV_COMP_ID_ALL) || (isPending(targetCompId, command) && !_canBeDuplicated(command))) {
+    if (!isIntervalCommand &&
+        ((targetCompId == MAV_COMP_ID_ALL) || (isPending(targetCompId, command) && !_canBeDuplicated(command)))) {
         bool    compIdAll       = targetCompId == MAV_COMP_ID_ALL;
         QString rawCommandName  = MissionCommandTree::instance()->rawName(command);
 
@@ -333,8 +349,9 @@ void MavCommandQueue::sendWorker(bool commandInt, bool showError,
         return;
     }
 
-    SharedLinkInterfacePtr sharedLink = _vehicle->vehicleLinkManager()->primaryLink().lock();
-    if (!sharedLink) {
+    const auto sharedLink =
+        isIntervalCommand ? SharedLinkInterfacePtr{} : _vehicle->vehicleLinkManager()->primaryLink().lock();
+    if (!isIntervalCommand && !sharedLink) {
         qCDebug(MavCommandQueueLog) << "sendWorker: primary link gone!";
 
         const MavCmdResultFailureCode_t failureCode = MavCmdResultFailureNoResponseToCommand;
@@ -370,6 +387,25 @@ void MavCommandQueue::sendWorker(bool commandInt, bool showError,
     entry.rgParam5          = param5;
     entry.rgParam6          = param6;
     entry.rgParam7          = param7;
+
+    if (isIntervalCommand) {
+        entry.maxTries = 1;
+        entry.intervalPriority = priority;
+        if (!intervalResultHandler) {
+            intervalResultHandler = [this, targetCompId, handler = entry.ackHandlerInfo](
+                                        const mavlink_command_ack_t& ack, MavCmdResultFailureCode_t failureCode, bool) {
+                if (handler.resultHandler) {
+                    (*handler.resultHandler)(handler.resultHandlerData, targetCompId, ack, failureCode);
+                } else {
+                    emit commandResult(_vehicle->id(), targetCompId, ack.command, ack.result, failureCode);
+                }
+            };
+        }
+        entry.intervalResultHandler = std::move(intervalResultHandler);
+        _queueInterval(std::move(entry));
+        return;
+    }
+
     entry.maxTries          = _shouldRetry(command) ? kMaxRetryCount : 1;
     entry.ackTimeoutMSecs   = sharedLink->linkConfiguration()->isHighLatency() ? _ackTimeoutMSecsHighLatency : _ackTimeoutMSecs();
     entry.elapsedTimer.start();
@@ -380,6 +416,165 @@ void MavCommandQueue::sendWorker(bool commandInt, bool showError,
     _sendFromList(_list.count() - 1);
 }
 
+void MavCommandQueue::_queueInterval(MavCommandListEntry_t entry)
+{
+    const int compId = entry.targetCompId;
+    if (_stopped) {
+        _finishInterval(entry, MavCmdResultFailureVehicleDestroyed);
+        return;
+    }
+    if (compId <= MAV_COMP_ID_ALL || compId > UINT8_MAX) {
+        qCDebug(MavCommandQueueLog) << "Invalid target component for message interval command:" << compId;
+        if (entry.showError) {
+            QGC::showAppMessage(tr("Unable to set message interval: Invalid target component %1.").arg(compId));
+        }
+        _finishInterval(entry, MavCmdResultFailureCancelled);
+        return;
+    }
+    const auto link = _vehicle->vehicleLinkManager()->primaryLink().lock();
+    if (_vehicle->vehicleLinkManager()->communicationLost() || !link || !link->isConnected()) {
+        _finishInterval(entry, MavCmdResultFailureCancelled);
+        return;
+    }
+
+    qsizetype insertIndex = _list.size();
+    std::optional<MavCommandListEntry_t> superseded;
+    for (qsizetype i = 0; i < _list.size(); ++i) {
+        const auto& waiting = _list.at(i);
+        if (waiting.command != entry.command || waiting.targetCompId != compId || waiting.elapsedTimer.isValid()) {
+            continue;
+        }
+        if (entry.intervalPriority == MessageIntervalPriority::Explicit &&
+            waiting.intervalPriority == MessageIntervalPriority::Background) {
+            insertIndex = qMin(insertIndex, i);
+        }
+        if (waiting.rgParam1 == entry.rgParam1) {
+            if (entry.intervalPriority == MessageIntervalPriority::Background &&
+                waiting.intervalPriority == MessageIntervalPriority::Explicit) {
+                _finishInterval(entry, MavCmdResultFailureCancelled);
+                return;
+            }
+            insertIndex = qMin(insertIndex, i);
+            superseded = _list.takeAt(i);
+            break;
+        }
+    }
+
+    _list.insert(insertIndex, std::move(entry));
+    const QPointer guard(this);
+    if (superseded) {
+        _finishInterval(*superseded, MavCmdResultFailureCancelled);
+    }
+    if (guard) {
+        _startNextInterval(compId);
+    }
+}
+
+void MavCommandQueue::_startNextInterval(int compId)
+{
+    const int index = findEntryIndex(compId, MAV_CMD_SET_MESSAGE_INTERVAL);
+    if (_stopped || index < 0 || _list[index].elapsedTimer.isValid()) {
+        return;
+    }
+
+    const auto& quietPeriod = _intervalComponents[compId].quietPeriod;
+    if (quietPeriod.isValid() && quietPeriod.elapsed() < INTERVAL_ACK_QUIET_PERIOD_MS) {
+        return;
+    }
+
+    const auto sharedLink = _vehicle->vehicleLinkManager()->primaryLink().lock();
+    if (!sharedLink) {
+        cancelMessageIntervals();
+        return;
+    }
+    _list[index].ackTimeoutMSecs =
+        sharedLink->linkConfiguration()->isHighLatency() ? _ackTimeoutMSecsHighLatency : _ackTimeoutMSecs();
+    _sendFromList(index);
+}
+
+void MavCommandQueue::_startIntervalQuietPeriod(int compId)
+{
+    _intervalComponents[compId].quietPeriod.start();
+    QTimer::singleShot(INTERVAL_ACK_QUIET_PERIOD_MS, Qt::PreciseTimer, this,
+                       [this, compId] { _startNextInterval(compId); });
+}
+
+bool MavCommandQueue::_ignoreIntervalAck(const mavlink_message_t& message, const mavlink_command_ack_t& ack)
+{
+    const quint32 targetSystem =
+        (message.incompat_flags & MAVLINK_IFLAG_TARGET32) ? message.target_sysid : ack.target_system;
+    if (message.sysid != _vehicle->id() ||
+        (targetSystem && targetSystem != MAVLinkProtocol::instance()->getSystemId()) ||
+        (ack.target_component && ack.target_component != MAVLinkProtocol::getComponentId())) {
+        return true;
+    }
+
+    auto& state = _intervalComponents[message.compid];
+    auto& previous = state.recentAcks[message.seq];
+    const uint messagesReceived = _vehicle->messagesReceived();
+    // Redundant links can deliver the same frame while a later request is already in flight.
+    if (previous.receivedAt.isValid() && previous.receivedAt.elapsed() < INTERVAL_ACK_QUIET_PERIOD_MS &&
+        messagesReceived - previous.messagesReceived < MAVLINK_SEQUENCE_SPACE &&
+        previous.checksum == message.checksum) {
+        return true;
+    }
+    previous.checksum = message.checksum;
+    previous.messagesReceived = messagesReceived;
+    previous.receivedAt.start();
+
+    return state.quietPeriod.isValid() && state.quietPeriod.elapsed() < INTERVAL_ACK_QUIET_PERIOD_MS;
+}
+
+void MavCommandQueue::_finishInterval(const MavCommandListEntry_t& entry, MavCmdResultFailureCode_t failureCode,
+                                      const mavlink_command_ack_t* commandAck)
+{
+    mavlink_command_ack_t failedAck{};
+    failedAck.command = MAV_CMD_SET_MESSAGE_INTERVAL;
+    failedAck.result = MAV_RESULT_FAILED;
+    const auto& ack = commandAck ? *commandAck : failedAck;
+    if (entry.showError) {
+        if (failureCode == MavCmdResultFailureNoResponseToCommand) {
+            QGC::showAppMessage(
+                tr("Vehicle did not respond to command: %1").arg(_formatCommand(entry.command, entry.rgParam1)));
+        } else if (failureCode == MavCmdResultCommandResultOnly && ack.result != MAV_RESULT_ACCEPTED) {
+            QGC::showAppMessage(tr("Vehicle rejected message interval command: %1 (%2)")
+                                    .arg(_formatCommand(entry.command, entry.rgParam1),
+                                         QGCMAVLink::mavResultToString(static_cast<MAV_RESULT>(ack.result))));
+        }
+    }
+
+    entry.intervalResultHandler(ack, failureCode, entry.elapsedTimer.isValid());
+}
+
+void MavCommandQueue::cancelMessageIntervals()
+{
+    _cancelIntervals(MavCmdResultFailureCancelled);
+}
+
+void MavCommandQueue::_cancelIntervals(MavCmdResultFailureCode_t failureCode)
+{
+    QList<MavCommandListEntry_t> cancelled;
+    for (qsizetype i = _list.size(); i > 0; --i) {
+        const auto& entry = _list[i - 1];
+        if (entry.command == MAV_CMD_SET_MESSAGE_INTERVAL) {
+            if (!_stopped && entry.elapsedTimer.isValid()) {
+                _startIntervalQuietPeriod(entry.targetCompId);
+            }
+            cancelled.prepend(_list.takeAt(i - 1));
+        }
+    }
+    if (_stopped) {
+        _list.clear();
+    }
+    const QPointer guard(this);
+    for (const auto& entry : std::as_const(cancelled)) {
+        _finishInterval(entry, failureCode);
+        if (!guard) {
+            return;
+        }
+    }
+}
+
 void MavCommandQueue::_sendFromList(int index)
 {
     MavCommandListEntry_t commandEntry = _list[index];
@@ -388,10 +583,19 @@ void MavCommandQueue::_sendFromList(int index)
     QString friendlyName = MissionCommandTree::instance()->friendlyName(commandEntry.command);
 
     if (++_list[index].tryCount > commandEntry.maxTries) {
+        if (commandEntry.command == MAV_CMD_SET_MESSAGE_INTERVAL) {
+            _startIntervalQuietPeriod(commandEntry.targetCompId);
+            _list.removeAt(index);
+            qCDebug(MavCommandQueueLog) << "No response to"
+                                        << _formatCommand(commandEntry.command, commandEntry.rgParam1);
+            _finishInterval(commandEntry, MavCmdResultFailureNoResponseToCommand);
+            return;
+        }
+
         QString logMsg = QStringLiteral("Giving up sending command after max retries: %1").arg(rawCommandName);
 
         // These commands identify their target message in param1.
-        if (commandEntry.command == MAV_CMD_REQUEST_MESSAGE || commandEntry.command == MAV_CMD_SET_MESSAGE_INTERVAL) {
+        if (commandEntry.command == MAV_CMD_REQUEST_MESSAGE) {
             int requestedMsgId = static_cast<int>(commandEntry.rgParam1);
             const mavlink_message_info_t* info = MAVLinkMessageInfo::byId(requestedMsgId);
             logMsg += QStringLiteral(" message: %1").arg(info ? info->name : QString::number(requestedMsgId));
@@ -469,7 +673,11 @@ void MavCommandQueue::_sendFromList(int index)
 
     // Each transmission needs a full ACK window, including the final retry.
     _list[index].elapsedTimer.start();
-    _vehicle->sendMessageOnLinkThreadSafe(sharedLink.get(), msg);
+    if (!_vehicle->sendMessageOnLinkThreadSafe(sharedLink.get(), msg) &&
+        commandEntry.command == MAV_CMD_SET_MESSAGE_INTERVAL) {
+        _list[index].elapsedTimer.invalidate();
+        cancelMessageIntervals();
+    }
 }
 
 void MavCommandQueue::_responseTimeoutCheck()
@@ -482,6 +690,7 @@ void MavCommandQueue::_responseTimeoutCheck()
     // handlers invoked from _sendFromList can also re-enter the queue and remove or
     // clear entries (e.g. closing the vehicle from within the callback), so re-validate
     // the stop flag and index on every iteration.
+    const QPointer guard(this);
     for (int i = _list.count() - 1; i >= 0; i--) {
         if (_stopped) {
             return;
@@ -491,9 +700,12 @@ void MavCommandQueue::_responseTimeoutCheck()
             continue;
         }
         MavCommandListEntry_t& commandEntry = _list[i];
-        if (commandEntry.elapsedTimer.elapsed() > commandEntry.ackTimeoutMSecs) {
+        if (commandEntry.elapsedTimer.isValid() && commandEntry.elapsedTimer.elapsed() > commandEntry.ackTimeoutMSecs) {
             // Try sending command again
             _sendFromList(i);
+            if (!guard) {
+                return;
+            }
         }
     }
 }
@@ -525,8 +737,13 @@ void MavCommandQueue::showCommandAckError(const mavlink_command_ack_t& ack)
 
 void MavCommandQueue::handleCommandAck(const mavlink_message_t& message, const mavlink_command_ack_t& ack)
 {
+    const bool isIntervalCommand = ack.command == MAV_CMD_SET_MESSAGE_INTERVAL;
+    if (isIntervalCommand && (_stopped || _ignoreIntervalAck(message, ack))) {
+        return;
+    }
+
     int entryIndex = findEntryIndex(message.compid, static_cast<MAV_CMD>(ack.command));
-    if (entryIndex == -1) {
+    if (entryIndex == -1 || (isIntervalCommand && !_list[entryIndex].elapsedTimer.isValid())) {
         QString rawCommandName = MissionCommandTree::instance()->rawName(static_cast<MAV_CMD>(ack.command));
         qCDebug(MavCommandQueueLog) << "handleCommandAck Ack not in list" << rawCommandName;
         return;
@@ -541,7 +758,9 @@ void MavCommandQueue::handleCommandAck(const mavlink_message_t& message, const m
             // Command has not completed yet, don't remove
             MavCommandListEntry_t& commandEntryRef = _list[entryIndex];
             commandEntryRef.maxTries = 1;         // Vehicle responded to command so don't retry
-            commandEntryRef.elapsedTimer.start(); // We've heard from vehicle, restart elapsed timer for no ack received timeout
+            if (!isIntervalCommand) {
+                commandEntryRef.elapsedTimer.start();
+            }
             commandEntry = commandEntryRef;
         }
 
@@ -552,7 +771,13 @@ void MavCommandQueue::handleCommandAck(const mavlink_message_t& message, const m
     }
 
     MavCommandListEntry_t commandEntry = _list.takeAt(entryIndex);
-    if (commandEntry.ackHandlerInfo.resultHandler) {
+    if (isIntervalCommand) {
+        const QPointer guard(this);
+        _finishInterval(commandEntry, MavCmdResultCommandResultOnly, &ack);
+        if (guard) {
+            _startNextInterval(commandEntry.targetCompId);
+        }
+    } else if (commandEntry.ackHandlerInfo.resultHandler) {
         (*commandEntry.ackHandlerInfo.resultHandler)(commandEntry.ackHandlerInfo.resultHandlerData, message.compid, ack, MavCmdResultCommandResultOnly);
     } else {
         if (commandEntry.showError) {
@@ -571,6 +796,10 @@ QString MavCommandQueue::failureCodeToString(MavCmdResultFailureCode_t failureCo
         return QStringLiteral("No Response To Command");
     case MavCmdResultFailureDuplicateCommand:
         return QStringLiteral("Duplicate Command");
+    case MavCmdResultFailureCancelled:
+        return QStringLiteral("Cancelled");
+    case MavCmdResultFailureVehicleDestroyed:
+        return QStringLiteral("Vehicle Destroyed");
     default:
         return QStringLiteral("Unknown (%1)").arg(failureCode);
     }

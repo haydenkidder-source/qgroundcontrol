@@ -304,11 +304,9 @@ bool APMFirmwarePlugin::adjustIncomingMavlinkMessage(Vehicle *vehicle, mavlink_m
         // We need to look at all heartbeats that go by from any component
         _handleIncomingHeartbeat(vehicle, message);
     } else if (message->msgid == MAVLINK_MSG_ID_BATTERY_STATUS && instanceData)  {
-        instanceData->lastBatteryStatusTime.start();
-        instanceData->consecutiveReinitAttempts = 0;
+        instanceData->batteryStream.reset(APMFirmwarePluginInstanceData::StreamRateRecovery::Clock::now());
     } else if (message->msgid == MAVLINK_MSG_ID_HOME_POSITION && instanceData)  {
-        instanceData->lastHomePositionTime.start();
-        instanceData->consecutiveReinitAttempts = 0;
+        instanceData->homeStream.reset(APMFirmwarePluginInstanceData::StreamRateRecovery::Clock::now());
     } else {
         // Only translate messages which come from ArduPilot code. All other components are expected to follow current mavlink spec.
         if (_ardupilotComponentMap[vehicle->id()][message->compid]) {
@@ -331,6 +329,23 @@ bool APMFirmwarePlugin::adjustIncomingMavlinkMessage(Vehicle *vehicle, mavlink_m
     return true;
 }
 
+void APMFirmwarePluginInstanceData::StreamRateRecovery::reset(Clock::time_point now)
+{
+    consecutiveAttempts = 0;
+    nextRetry = now + RETRY_DELAYS.front();
+}
+
+bool APMFirmwarePluginInstanceData::StreamRateRecovery::retryIfStale(Clock::time_point now, bool communicationLost)
+{
+    if (communicationLost || now < nextRetry) {
+        return false;
+    }
+
+    consecutiveAttempts = std::min(consecutiveAttempts + 1, RETRY_DELAYS.size() - 1);
+    nextRetry = now + RETRY_DELAYS[consecutiveAttempts];
+    return true;
+}
+
 void APMFirmwarePlugin::_checkStreamRates(Vehicle* vehicle)
 {
     if (!vehicle) {
@@ -342,26 +357,15 @@ void APMFirmwarePlugin::_checkStreamRates(Vehicle* vehicle)
         return;
     }
 
-    const int reinitStreamsTimeoutMs = QGC::runningUnitTests() ? 1000 : 10000;
-    const auto isStale = [reinitStreamsTimeoutMs](const QElapsedTimer& lastReceived) {
-        return !lastReceived.isValid() || lastReceived.elapsed() > reinitStreamsTimeoutMs;
-    };
-    if (!isStale(instanceData->lastBatteryStatusTime) && !isStale(instanceData->lastHomePositionTime)) {
-        return;
+    const auto now = APMFirmwarePluginInstanceData::StreamRateRecovery::Clock::now();
+    const bool communicationLost = vehicle->vehicleLinkManager()->communicationLost();
+    const bool batteryStale = instanceData->batteryStream.retryIfStale(now, communicationLost);
+    const bool homeStale = instanceData->homeStream.retryIfStale(now, communicationLost);
+    if (batteryStale || homeStale) {
+        qCDebug(APMFirmwarePluginLog) << "Reinitializing stale streams, battery:" << batteryStale
+                                      << "home position:" << homeStale;
+        initializeStreamRates(vehicle);
     }
-
-    // Limit repeated bursts on degraded links, but keep trying once a minute so recovery is still possible.
-    // Saturate the exponent as well as the interval to avoid overflow during prolonged outages.
-    const int backoffMs = reinitStreamsTimeoutMs * std::min(1 << instanceData->consecutiveReinitAttempts, 6);
-    if (instanceData->lastReinitAttemptTime.elapsed() < backoffMs) {
-        qCDebug(APMFirmwarePluginLog) << "Stream reinitialization suppressed by backoff, interval ms:" << backoffMs;
-        return;
-    }
-
-    qCDebug(APMFirmwarePluginLog) << "Reinitializing stale streams, backoff interval ms:" << backoffMs;
-    instanceData->lastReinitAttemptTime.start();
-    instanceData->consecutiveReinitAttempts = std::min(instanceData->consecutiveReinitAttempts + 1, 3);
-    initializeStreamRates(vehicle);
 }
 
 void APMFirmwarePlugin::adjustOutgoingMavlinkMessageThreadSafe(Vehicle *vehicle, LinkInterface *outgoingLink, mavlink_message_t *message)
@@ -439,7 +443,9 @@ void APMFirmwarePlugin::initializeStreamRates(Vehicle *vehicle)
         instanceData = new APMFirmwarePluginInstanceData(vehicle);
         vehicle->setFirmwarePluginInstanceData(instanceData);
         // Allow the initial requests time to produce telemetry without pretending it was received.
-        instanceData->lastReinitAttemptTime.start();
+        const auto now = APMFirmwarePluginInstanceData::StreamRateRecovery::Clock::now();
+        instanceData->batteryStream.reset(now);
+        instanceData->homeStream.reset(now);
         auto* timer = new QTimer(instanceData);
         connect(timer, &QTimer::timeout, instanceData, [this, vehicle]() { _checkStreamRates(vehicle); });
         timer->start(QGC::runningUnitTests() ? 100 : 2000);
@@ -479,19 +485,13 @@ void APMFirmwarePlugin::initializeStreamRates(Vehicle *vehicle)
     // ArduPilot only sends home position on first boot and then when it arms. It does not stream the position.
     // This means that depending on when QGC connects to the vehicle it may not have home position.
     // This can cause various features to not be available. So we request home position streaming ourselves.
-    vehicle->sendMavCommand(MAV_COMP_ID_AUTOPILOT1, MAV_CMD_SET_MESSAGE_INTERVAL, false /* showError */, MAVLINK_MSG_ID_HOME_POSITION, 1000000 /* 1 second interval in usec */);
+    vehicle->setMessageInterval(MAV_COMP_ID_AUTOPILOT1, MAVLINK_MSG_ID_HOME_POSITION, 1000000,
+                                Vehicle::MessageIntervalPriority::Background);
 
     // ArduPilot doesn't send MAVLINK_MSG_ID_EXTENDED_SYS_STATE messages unless requested, so we request it to
     // make the LandAbort action available.
-    // COMMAND_ACK doesn't echo back which message id a MAV_CMD_SET_MESSAGE_INTERVAL was for, so MavCommandQueue
-    // can only match an incoming ack to the oldest still-pending request of the same command/component. Sending
-    // this while the HOME_POSITION request above is still outstanding risks the two acks being cross-matched,
-    // which can leave one of the two requests permanently unacknowledged. Delaying comfortably past the other
-    // request's ack timeout keeps only one MAV_CMD_SET_MESSAGE_INTERVAL in flight at a time.
-    constexpr int kExtendedSysStateRequestDelayMs = 5000;
-    vehicle->sendMavCommandDelayed(MAV_COMP_ID_AUTOPILOT1, MAV_CMD_SET_MESSAGE_INTERVAL, false /* showError */,
-                                   kExtendedSysStateRequestDelayMs, MAVLINK_MSG_ID_EXTENDED_SYS_STATE,
-                                   1000000 /* 1 second interval in usec */);
+    vehicle->setMessageInterval(MAV_COMP_ID_AUTOPILOT1, MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 1000000,
+                                Vehicle::MessageIntervalPriority::Background);
 }
 
 APMFirmwarePlugin::FirmwareParameterHeader APMFirmwarePlugin::_parseParamsHeader(const QString &filePath)
@@ -566,7 +566,7 @@ void APMFirmwarePlugin::initializeVehicle(Vehicle *vehicle)
         if (offlineParameterHeader.vehicleType != MAV_TYPE_GENERIC) {
             vehicle->setFirmwareVersion(offlineParameterHeader.versionNumber.majorVersion(), offlineParameterHeader.versionNumber.minorVersion(), offlineParameterHeader.versionNumber.microVersion());
         }
-    } else {
+    } else if (!vehicle->vehicleLinkManager()->communicationLost()) {
         initializeStreamRates(vehicle);
     }
 
