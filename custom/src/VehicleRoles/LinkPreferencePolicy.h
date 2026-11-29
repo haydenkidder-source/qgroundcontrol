@@ -20,9 +20,7 @@ public:
 
     struct TransferFlags
     {
-        bool parametersReady = false;
-        bool pendingWrites = false;
-        bool loadProgressActive = false;
+        bool parameterTransferActive = false;
         bool missionBusy = false;
         bool fenceBusy = false;
         bool rallyBusy = false;
@@ -67,6 +65,7 @@ public:
     /// Empty means no switch. A request stays pending until observed as primary, lost, or cancelled.
     QString evaluate(const Input& input, qint64 now);
     void observe(const Input& input, qint64 now);
+    void renameLink(const QString& oldName, const QString& newName);
 
     /// Read after observe(). Only Ready permits a new switch request; Switching means one is already pending.
     Status status(const Input& input, qint64 now) const;

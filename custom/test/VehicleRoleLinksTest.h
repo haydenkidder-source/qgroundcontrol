@@ -29,6 +29,8 @@ private slots:
     void _duplicateSavedPreferences();
     void _loadPreferences_data();
     void _loadPreferences();
+    void _configurationRenamePreferences_data();
+    void _configurationRenamePreferences();
 
 private:
     QTemporaryDir _directory;

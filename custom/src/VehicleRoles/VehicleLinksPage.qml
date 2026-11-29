@@ -515,6 +515,11 @@ AnalyzePage {
                             function onPrimaryLinkChanged() { Qt.callLater(entrySection._refreshLinkState) }
                         }
 
+                        Connections {
+                            target: _controller
+                            function onLinkConfigurationRenamed() { Qt.callLater(entrySection._refreshLinkState) }
+                        }
+
                         Component.onCompleted: Qt.callLater(_refreshLinkState)
                     }
                 }

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <utility>
 
 #include <QtCore/QDateTime>
 #include <QtCore/QFile>
@@ -14,6 +15,7 @@
 #include <QtCore/QUuid>
 
 #include "AppSettings.h"
+#include "LinkConfiguration.h"
 #include "LinkManager.h"
 #include "LinkPreferenceController.h"
 #include "QGCCorePlugin.h"
@@ -104,6 +106,64 @@ VehicleRoleController::VehicleRoleController(QObject* parent)
         ++_linkReturnStatusRevision;
         emit linkReturnStatusChanged();
     });
+
+    auto* configs = LinkManager::instance()->property("linkConfigurations").value<QmlObjectListModel*>();
+    if (configs) {
+        const auto watch = [this, configs](const QModelIndex&, int first, int last) {
+            for (int i = first; i <= last; ++i) {
+                _watchLinkConfiguration(configs->value<LinkConfiguration*>(i));
+            }
+        };
+        watch({}, 0, configs->count() - 1);
+        connect(configs, &QAbstractItemModel::rowsInserted, this, watch);
+        connect(configs, &QAbstractItemModel::rowsAboutToBeRemoved, this,
+                [this, configs](const QModelIndex&, int first, int last) {
+                    for (int i = first; i <= last; ++i) {
+                        disconnect(configs->value<LinkConfiguration*>(i), &LinkConfiguration::nameChanged, this,
+                                   nullptr);
+                    }
+                });
+    }
+}
+
+void VehicleRoleController::_watchLinkConfiguration(LinkConfiguration* config)
+{
+    if (config) {
+        connect(config, &LinkConfiguration::nameChanged, this,
+                [this, previousName = config->name()](QString name) mutable {
+                    if (previousName != name) {
+                        _linkConfigurationRenamed(std::exchange(previousName, name), name);
+                    }
+                });
+    }
+}
+
+void VehicleRoleController::_linkConfigurationRenamed(const QString& oldName, const QString& newName)
+{
+    const auto* manager = LinkManager::instance();
+    // The signal fires after the name changes, so the renamed configuration is now counted under newName.
+    const bool unambiguous = !oldName.isEmpty() && !newName.isEmpty() && manager->configurationCount(oldName) == 0 &&
+                             manager->configurationCount(newName) == 1;
+    bool changed = false;
+    if (unambiguous) {
+        for (int i = 0; i < _roleEntries->count(); ++i) {
+            auto* links = _roleEntries->value<VehicleRoleEntry*>(i)->links();
+            for (int j = 0; j < links->count(); ++j) {
+                auto* link = links->value<VehicleRoleLinkEntry*>(j);
+                if (link->preferred() && link->linkConfigName() == oldName) {
+                    link->setLinkConfigName(newName);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (changed) {
+        _save();
+    }
+    emit linkConfigurationRenamed(oldName, newName, unambiguous);
+    if (changed) {
+        emit linkPreferencesChanged();
+    }
 }
 
 QString VehicleRoleController::linkReturnStatus(quint32 sysid) const

@@ -650,6 +650,7 @@ void ParameterManager::_resetHashCheck()
 
 void ParameterManager::refreshAllParameters(uint8_t componentId)
 {
+    _refreshRequested.start();
     _resetHashCheck();
     setParameterDownloadSkipped(false);
     _refreshAllProgressActive = true;
@@ -1723,6 +1724,16 @@ QList<int> ParameterManager::componentIds() const
 bool ParameterManager::pendingWrites() const
 {
     return _pendingWritesCount > 0;
+}
+
+bool ParameterManager::parameterTransferActive() const
+{
+    // Superset of the old guard (pending writes or visible load progress), so it can only add protection. The
+    // grace window covers the silent gap between a refresh request and its first reply; the rest is existing state.
+    const int graceMs = QGC::runningUnitTests() ? kTestRefreshReplyGraceMs : kRefreshReplyGraceMs;
+    return pendingWrites() || loadProgress() > 0 || _ftpDownloadInProgress || _hashCheckTimer.isActive() ||
+           _paramRequestListTimer.isActive() || _waitingParamTimeoutTimer.isActive() ||
+           (_refreshRequested.isValid() && !_refreshRequested.hasExpired(graceMs));
 }
 
 #ifdef QGC_UNITTEST_BUILD
