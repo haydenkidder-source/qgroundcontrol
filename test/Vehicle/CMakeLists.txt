@@ -30,8 +30,12 @@ target_sources(
         InitialConnectPeripheralStartupTest.h
         MAVLinkLogManagerTest.cc
         MAVLinkLogManagerTest.h
+        MavCommandIntXYTest.cc
+        MavCommandIntXYTest.h
         MavCommandQueueReentrancyTest.cc
         MavCommandQueueReentrancyTest.h
+        MessageIntervalCommandTest.cc
+        MessageIntervalCommandTest.h
         MultiVehicleManagerTest.cc
         MultiVehicleManagerTest.h
         PX4CalibrationStatusTextTest.cc
@@ -103,7 +107,9 @@ add_qgc_test(GuidedModeROIAPMTest LABELS Integration Vehicle)
 add_qgc_test(InitialConnectTest LABELS Integration Vehicle)
 add_qgc_test(InitialConnectPeripheralStartupTest LABELS Integration Vehicle)
 add_qgc_test(MAVLinkLogManagerTest LABELS Integration Vehicle)
+add_qgc_test(MavCommandIntXYTest LABELS Integration Vehicle)
 add_qgc_test(MavCommandQueueReentrancyTest LABELS Integration Vehicle)
+add_qgc_test(MessageIntervalCommandTest LABELS Integration Vehicle)
 add_qgc_test(MultiVehicleManagerTest LABELS Integration Vehicle)
 add_qgc_test(PX4CalibrationStatusTextTest LABELS Integration Vehicle)
 add_qgc_test(PX4ExternalFlightModesTest LABELS Unit Vehicle)

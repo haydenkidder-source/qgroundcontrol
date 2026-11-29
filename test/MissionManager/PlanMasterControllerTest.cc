@@ -19,6 +19,7 @@
 #include "GeoFenceController.h"
 #include "GeoFenceManager.h"
 #include "MissionController.h"
+#include "MissionItem.h"
 #include "MissionManager.h"
 #include "MockLink.h"
 #include "MultiSignalSpy.h"
@@ -740,58 +741,83 @@ QList<int32_t> PlanMasterControllerTest::_driftingWireIntegers(int32_t first, in
 void PlanMasterControllerTest::_testVerifiedFenceMergeUsesWireIdentity_data()
 {
     QTest::addColumn<QString>("kind");
-    QTest::addColumn<double>("planSteps");
-    QTest::addColumn<double>("fenceSteps");
+    QTest::addColumn<QList<QGeoCoordinate>>("planVertices");
+    QTest::addColumn<QList<QGeoCoordinate>>("fenceVertices");
+    QTest::addColumn<double>("fenceRadius");
     QTest::addColumn<bool>("different");
 
+    const QList<int32_t> latitudes = _driftingWireIntegers(470000000, 3);
+    const QList<int32_t> longitudes = _driftingWireIntegers(85000000, 3);
+    QCOMPARE(latitudes.count(), 3);
+    QCOMPARE(longitudes.count(), 3);
+    const auto ring = [&](double latitudeSteps, double longitudeSteps) {
+        QList<QGeoCoordinate> vertices;
+        for (int i = 0; i < 3; ++i) {
+            vertices.append(
+                QGeoCoordinate((latitudes[i] + latitudeSteps) * 1e-7, (longitudes[i] + longitudeSteps) * 1e-7, 30));
+        }
+        return vertices;
+    };
+    const auto row = [](const QString& kind, const char* name, const QList<QGeoCoordinate>& planVertices,
+                        const QList<QGeoCoordinate>& fenceVertices, bool different, double fenceRadius = 50.0) {
+        QTest::newRow(qPrintable(QStringLiteral("%1: %2").arg(kind, QString::fromLatin1(name))))
+            << kind << planVertices << fenceVertices << fenceRadius << different;
+    };
+
+    const QList<QGeoCoordinate> baseRing = ring(0, 0);
     for (const QString& kind : {QStringLiteral("polygon"), QStringLiteral("circle"), QStringLiteral("return point")}) {
-        const auto row = [&kind](const char* name, double planSteps, double fenceSteps, bool different) {
-            QTest::newRow(qPrintable(QStringLiteral("%1: %2").arg(kind, QString::fromLatin1(name))))
-                << kind << planSteps << fenceSteps << different;
-        };
-        row("same wire integers", 0, 0, false);
-        row("plan digits below half a step", 0.4, 0, false);
-        row("plan digits above half a step round up", 0.6, 1, false);
-        row("one step apart", 0, 1, true);
-        row("plan digits above half a step against the lower integer", 0.6, 0, true);
+        row(kind, "same wire integers", baseRing, baseRing, false);
+        row(kind, "plan digits below half a step", ring(0.4, 0.4), baseRing, false);
+        row(kind, "plan digits above half a step round up", ring(0.6, 0.6), ring(1, 1), false);
+        row(kind, "one step apart", baseRing, ring(1, 1), true);
+        row(kind, "plan digits above half a step against the lower integer", ring(0.6, 0.6), baseRing, true);
     }
+
+    const QString circle = QStringLiteral("circle");
+    row(circle, "latitude only", baseRing, ring(1, 0), true);
+    row(circle, "longitude only", baseRing, ring(0, 1), true);
+    row(circle, "radius only", baseRing, baseRing, true, 51.0);
+
+    QList<QGeoCoordinate> higherReturn = baseRing;
+    higherReturn.first().setAltitude(31);
+    row(QStringLiteral("return point"), "altitude only", baseRing, higherReturn, true);
+
+    const QString polygon = QStringLiteral("polygon");
+    QList<QGeoCoordinate> longerRing = baseRing;
+    longerRing.append(QGeoCoordinate(47.001, 8.5, 30));
+    row(polygon, "one extra plan vertex", longerRing, baseRing, true);
+    row(polygon, "reversed ring", baseRing, {baseRing[2], baseRing[1], baseRing[0]}, false);
+    row(polygon, "rotated ring", baseRing, {baseRing[1], baseRing[2], baseRing[0]}, false);
 }
 
 void PlanMasterControllerTest::_testVerifiedFenceMergeUsesWireIdentity()
 {
     QFETCH(QString, kind);
-    QFETCH(double, planSteps);
-    QFETCH(double, fenceSteps);
+    QFETCH(QList<QGeoCoordinate>, planVertices);
+    QFETCH(QList<QGeoCoordinate>, fenceVertices);
+    QFETCH(double, fenceRadius);
     QFETCH(bool, different);
 
     _connectMockLink(MAV_AUTOPILOT_PX4);
     QVERIFY(vehicle());
     QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
     GeoFenceController* const fence = _masterController->geoFenceController();
-    const QList<int32_t> latitudes = _driftingWireIntegers(470000000, 3);
-    const QList<int32_t> longitudes = _driftingWireIntegers(85000000, 3);
-    QCOMPARE(latitudes.count(), 3);
-    QCOMPARE(longitudes.count(), 3);
-    const auto ring = [&](double steps) {
-        QList<QGeoCoordinate> vertices;
-        for (int i = 0; i < 3; ++i) {
-            vertices.append(QGeoCoordinate((latitudes[i] + steps) * 1e-7, (longitudes[i] + steps) * 1e-7, 30));
-        }
-        return vertices;
-    };
+    const bool isPolygon = kind == QLatin1String("polygon");
+    const bool isCircle = kind == QLatin1String("circle");
 
     PlanMasterController::VerifiedFence snapshot;
-    if (kind == QLatin1String("polygon")) {
+    if (isPolygon) {
         auto* polygon = new QGCFencePolygon(false, fence);
-        polygon->appendVertices(ring(planSteps));
+        polygon->appendVertices(planVertices);
         fence->polygons()->append(polygon);
-        snapshot.shapes.append({true, false, ring(fenceSteps), 0});
-    } else if (kind == QLatin1String("circle")) {
-        fence->circles()->append(new QGCFenceCircle(ring(planSteps).first(), 50, false, fence));
-        snapshot.shapes.append({false, false, {ring(fenceSteps).first()}, 50});
+        snapshot.shapes.append({true, false, fenceVertices, 0});
+    } else if (isCircle) {
+        fence->circles()->append(new QGCFenceCircle(planVertices.first(), 50, false, fence));
+        snapshot.shapes.append({false, false, {fenceVertices.first()}, fenceRadius});
     } else {
-        fence->setBreachReturnPoint(ring(planSteps).first());
-        snapshot.returnPoint = ring(fenceSteps).first();
+        fence->setBreachReturnPoint(planVertices.first());
+        fence->breachReturnAltitude()->setRawValue(planVertices.first().altitude());
+        snapshot.returnPoint = fenceVertices.first();
     }
     const auto result = PlanMasterController::applyVerifiedFenceForTest(
         vehicle(), snapshot, PlanMasterController::ExternalFencePolicy::Merge);
@@ -799,9 +825,12 @@ void PlanMasterControllerTest::_testVerifiedFenceMergeUsesWireIdentity()
     if (kind == QLatin1String("return point")) {
         QCOMPARE(result.shapesAdded, 0);
         QCOMPARE(result.returnPointConflict, different);
+        QCOMPARE(fence->breachReturnPoint(), planVertices.first());
     } else {
         QCOMPARE(result.shapesAdded, different ? 1 : 0);
         QVERIFY(!result.returnPointConflict);
+        QCOMPARE(fence->polygons()->count(), isPolygon ? 1 + result.shapesAdded : 0);
+        QCOMPARE(fence->circles()->count(), isCircle ? 1 + result.shapesAdded : 0);
     }
 }
 
@@ -838,10 +867,9 @@ void PlanMasterControllerTest::_testDegreesToWire()
     QCOMPARE(int(PlanManager::degreesToWire(degrees)), expected);
 }
 
-void PlanMasterControllerTest::_testDegreesToWireRecoversEveryWireInteger()
+void PlanMasterControllerTest::_testDegreesToWireRecoversSampledWireIntegers()
 {
-    // The decoder turns wire integer n into n * 1e-7, so every n must encode back to itself. A prime stride
-    // keeps the sweep from lining up with any decimal pattern.
+    // A prime stride avoids lining up the sample with a decimal pattern. Check bounds and zero separately.
     constexpr qint64 kStride = 9973;
     qint64 checked = 0;
     qint64 truncationDrifts = 0;
@@ -898,6 +926,18 @@ void PlanMasterControllerTest::_testSameWirePosition_data()
     QTest::newRow("across the sign boundary") << at(1, 0) << at(-1, 0) << false;
     QTest::newRow("zero against one step") << at(0, 0) << at(1, 0) << false;
     QTest::newRow("under half a step of zero on either side") << at(0.4, -0.4) << at(0, 0) << true;
+    QTest::newRow("unset against valid zero") << QGeoCoordinate() << at(0, 0) << false;
+    QGeoCoordinate missingLatitude;
+    missingLatitude.setLongitude(8.5);
+    QCOMPARE(missingLatitude.longitude(), 8.5);
+    QVERIFY(!missingLatitude.isValid());
+    QTest::newRow("missing latitude against latitude zero") << missingLatitude << QGeoCoordinate(0, 8.5) << false;
+    QGeoCoordinate missingLongitude;
+    missingLongitude.setLatitude(47);
+    QCOMPARE(missingLongitude.latitude(), 47.0);
+    QVERIFY(!missingLongitude.isValid());
+    QTest::newRow("missing longitude against longitude zero") << missingLongitude << QGeoCoordinate(47, 0) << false;
+    QTest::newRow("altitude ignored") << QGeoCoordinate(47, 8.5) << QGeoCoordinate(47, 8.5, 30) << true;
 }
 
 void PlanMasterControllerTest::_testSameWirePosition()
@@ -954,6 +994,21 @@ void PlanMasterControllerTest::_testSameWireRing_data()
     QTest::newRow("first has an extra vertex") << longer << ring << false;
     QTest::newRow("both empty") << QList<QGeoCoordinate>() << QList<QGeoCoordinate>() << false;
     QTest::newRow("empty against a ring") << QList<QGeoCoordinate>() << ring << false;
+
+    const QList<QGeoCoordinate> single{ring[0]};
+    const QList<QGeoCoordinate> pair{ring[0], ring[1]};
+    QTest::newRow("one vertex matches") << single << QList<QGeoCoordinate>{decimal[0]} << true;
+    QTest::newRow("one vertex differs") << single << QList<QGeoCoordinate>{ring[1]} << false;
+    QTest::newRow("two vertices reversed") << pair << reversed(pair) << true;
+    QTest::newRow("one of two vertices differs") << pair << QList<QGeoCoordinate>{ring[0], ring[2]} << false;
+    QTest::newRow("one versus two vertices") << single << pair << false;
+    QTest::newRow("unset vertex against valid zero")
+        << QList<QGeoCoordinate>{QGeoCoordinate()} << QList<QGeoCoordinate>{QGeoCoordinate(0, 0)} << false;
+    const QList<QGeoCoordinate> repeated{ring[0], ring[0], ring[1], ring[2]};
+    QTest::newRow("repeated vertices rotated by two")
+        << repeated << QList<QGeoCoordinate>{ring[1], ring[2], ring[0], ring[0]} << true;
+    QTest::newRow("repeated first vertex needs a later start")
+        << repeated << QList<QGeoCoordinate>{ring[0], ring[1], ring[2], ring[0]} << true;
 }
 
 void PlanMasterControllerTest::_testSameWireRing()
@@ -982,6 +1037,10 @@ void PlanMasterControllerTest::_testFenceRoundTripKeepsWireIntegers()
     for (int i = 0; i < 4; ++i) {
         ring.append(QGeoCoordinate(latitudes[i] * 1e-7, longitudes[i] * 1e-7));
     }
+    ring.append(QGeoCoordinate(47.00000004, 8.50000004));
+    ring.append(QGeoCoordinate(47.00000006, 8.50000006));
+    const QList<int32_t> expectedLatitudes = latitudes + QList<int32_t>{470000000, 470000001};
+    const QList<int32_t> expectedLongitudes = longitudes + QList<int32_t>{85000000, 85000001};
     const auto storedWire = [this](bool latitude) {
         QList<int32_t> wire;
         for (const mavlink_mission_item_int_t& item : mockLink()->fenceItems()) {
@@ -1002,8 +1061,8 @@ void PlanMasterControllerTest::_testFenceRoundTripKeepsWireIntegers()
         fence->sendToVehicle(QGeoCoordinate(), polygons, circles);
         QTRY_COMPARE_WITH_TIMEOUT(sent.count(), 1, TestTimeout::longMs());
         QVERIFY(!sent.first().at(0).toBool());
-        QCOMPARE(storedWire(true), latitudes);
-        QCOMPARE(storedWire(false), longitudes);
+        QCOMPARE(storedWire(true), expectedLatitudes);
+        QCOMPARE(storedWire(false), expectedLongitudes);
 
         QSignalSpy loaded(fence, &GeoFenceManager::loadComplete);
         fence->loadFromVehicle();
@@ -1012,6 +1071,54 @@ void PlanMasterControllerTest::_testFenceRoundTripKeepsWireIntegers()
         polygons.clearAndDeleteContents();
         polygons.append(new QGCFencePolygon(fence->polygons().first(), &polygons));
     }
+}
+
+void PlanMasterControllerTest::_testMissionFrameParamsToWire_data()
+{
+    QTest::addColumn<double>("param5");
+    QTest::addColumn<double>("param6");
+    QTest::addColumn<int32_t>("expectedX");
+    QTest::addColumn<int32_t>("expectedY");
+
+    QTest::newRow("signed fractional values truncate") << 12.75 << -34.75 << int32_t{12} << int32_t{-34};
+    QTest::newRow("NaNs encode as zero") << qQNaN() << qQNaN() << int32_t{0} << int32_t{0};
+    QTest::newRow("infinities encode as zero") << qInf() << -qInf() << int32_t{0} << int32_t{0};
+    QTest::newRow("finite overflow clamps")
+        << 1e20 << -1e20 << std::numeric_limits<int32_t>::max() << std::numeric_limits<int32_t>::min();
+}
+
+void PlanMasterControllerTest::_testMissionFrameParamsToWire()
+{
+    QFETCH(double, param5);
+    QFETCH(double, param6);
+    QFETCH(int32_t, expectedX);
+    QFETCH(int32_t, expectedY);
+
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    QVERIFY(vehicle());
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
+    MissionManager* const mission = vehicle()->missionManager();
+    QVERIFY(mission);
+    QVERIFY(!mission->inProgress());
+
+    // PX4 skips the home item at sequence zero.
+    auto* home = new MissionItem(mission);
+    auto* item = new MissionItem(1, MAV_CMD_DO_CHANGE_SPEED, MAV_FRAME_MISSION, 0, 5, -1, 0, param5, param6, 0, true,
+                                 false, mission);
+    QSignalSpy sent(mission, &PlanManager::sendComplete);
+    mission->writeMissionItems({home, item});
+    QTRY_COMPARE_WITH_TIMEOUT(sent.count(), 1, TestTimeout::longMs());
+    QVERIFY(!sent.first().at(0).toBool());
+
+    mavlink_message_t message{};
+    QVERIFY(mockLink()->lastReceivedMavlinkMessage(MAVLINK_MSG_ID_MISSION_ITEM_INT, message));
+    mavlink_mission_item_int_t wireItem{};
+    mavlink_msg_mission_item_int_decode(&message, &wireItem);
+    QCOMPARE(wireItem.mission_type, static_cast<uint8_t>(MAV_MISSION_TYPE_MISSION));
+    QCOMPARE(wireItem.frame, static_cast<uint8_t>(MAV_FRAME_MISSION));
+    QCOMPARE(wireItem.command, static_cast<uint16_t>(MAV_CMD_DO_CHANGE_SPEED));
+    QCOMPARE(wireItem.x, expectedX);
+    QCOMPARE(wireItem.y, expectedY);
 }
 
 void PlanMasterControllerTest::_testStaleInitialPlanLoadRallyCompletePreservesPlan()

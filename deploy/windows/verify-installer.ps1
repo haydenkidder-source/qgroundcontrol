@@ -20,8 +20,20 @@ if ($Phase -eq 'Install') {
     }
     $settingsDir = Join-Path $settingsRoot "QGroundControl"
     $settingsMarker = Join-Path $settingsDir "installer-upgrade-test.txt"
+    $cmakeCache = Join-Path $installerExe.DirectoryName "CMakeCache.txt"
+    $stableBuild = Select-String -LiteralPath $cmakeCache -Pattern '^QGC_STABLE_BUILD:BOOL=(ON|OFF)$'
+    if (-not $stableBuild) {
+      Write-Error "Unable to determine the installer build variant from $cmakeCache"
+      exit 1
+    }
+    $settingsName = "Custom-QGroundControl"
+    if ($stableBuild.Line -eq "QGC_STABLE_BUILD:BOOL=OFF") {
+      $settingsName += " Daily"
+    }
+    $settingsFile = Join-Path $settingsDir "$settingsName.ini"
     New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
     Set-Content -Path $settingsMarker -Value "preserve during upgrade"
+    Set-Content -LiteralPath $settingsFile -Value "[InstallerSmokeTest]", "Enabled=true", "Version=1"
     Write-Host "Upgrading in place: $oldInstallDir"
     $upgrade = Start-Process -FilePath $installerExe.FullName -ArgumentList "/S", "/D=$oldInstallDir" -Wait -NoNewWindow -PassThru
     if ($upgrade.ExitCode -ne 0) {
@@ -117,26 +129,31 @@ if ($Phase -eq 'Install') {
     }
     "QGC_INSTALL_TEST_DIR=$installDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
     "QGC_INSTALL_TEST_BINARY=$binary" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-    "QGC_INSTALL_TEST_SETTINGS=$settingsDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    "QGC_INSTALL_TEST_SETTINGS_FILE=$settingsFile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    "QGC_INSTALL_TEST_SETTINGS_MARKER=$settingsMarker" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    "QGC_INSTALL_TEST_INSTALLER=$($installerExe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
     "QGC_INSTALL_TEST_UNINSTALL_KEY=$uninstallKey" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
     "QGC_INSTALL_TEST_WER_KEY=$werKey" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
     "QGC_INSTALL_TEST_START_MENU=$startMenuDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 }
 
 if ($Phase -eq 'Uninstall') {
+    $settingsFile = $env:QGC_INSTALL_TEST_SETTINGS_FILE
+    $settingsMarker = $env:QGC_INSTALL_TEST_SETTINGS_MARKER
     $uninstaller = Get-ChildItem -Path $env:QGC_INSTALL_TEST_DIR -Filter "*Uninstall*.exe" -Recurse | Select-Object -First 1
     if (-not $uninstaller) {
       Write-Error "Uninstaller not found in $env:QGC_INSTALL_TEST_DIR"
       exit 1
     }
     # _?= keeps the self-copying NSIS uninstaller in place so -Wait is meaningful.
-    Start-Process -FilePath $uninstaller.FullName -ArgumentList "/S _?=$($uninstaller.DirectoryName)" -Wait -NoNewWindow
-    if (Test-Path $env:QGC_INSTALL_TEST_BINARY) {
-      Write-Error "Installed executable remains after uninstall"
+    $uninstall = Start-Process -FilePath $uninstaller.FullName -ArgumentList "/S _?=$($uninstaller.DirectoryName)" `
+      -Wait -NoNewWindow -PassThru
+    if ($uninstall.ExitCode -ne 0) {
+      Write-Error "Default uninstall failed with exit code $($uninstall.ExitCode)"
       exit 1
     }
-    if (Test-Path $env:QGC_INSTALL_TEST_SETTINGS) {
-      Write-Error "Application data remains after a normal uninstall"
+    if (Test-Path $env:QGC_INSTALL_TEST_BINARY) {
+      Write-Error "Installed executable remains after uninstall"
       exit 1
     }
     if (Test-Path -LiteralPath $env:QGC_INSTALL_TEST_UNINSTALL_KEY) {
@@ -151,4 +168,41 @@ if ($Phase -eq 'Uninstall') {
       Write-Error "Start Menu directory remains after uninstall"
       exit 1
     }
+    if (-not (Test-Path -LiteralPath $settingsFile -PathType Leaf)) {
+      Write-Error "Default uninstall removed the settings file"
+      exit 1
+    }
+    if (-not (Test-Path -LiteralPath $settingsMarker -PathType Leaf)) {
+      Write-Error "Default uninstall removed the upgrade marker"
+      exit 1
+    }
+
+    # CPack uses the uninstall registry entry to locate Start Menu shortcuts.
+    foreach ($attempt in 1..2) {
+      $reinstall = Start-Process -FilePath $env:QGC_INSTALL_TEST_INSTALLER `
+        -ArgumentList "/S", "/D=$env:QGC_INSTALL_TEST_DIR" -Wait -NoNewWindow -PassThru
+      if ($reinstall.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $env:QGC_INSTALL_TEST_UNINSTALL_KEY)) {
+        Write-Error "Reinstall before opt-in uninstall $attempt failed (exit code $($reinstall.ExitCode))"
+        exit 1
+      }
+      if ($attempt -eq 1 -and -not (Test-Path -LiteralPath $settingsFile -PathType Leaf)) {
+        Write-Error "Settings file is missing before the first opt-in uninstall"
+        exit 1
+      }
+      $uninstall = Start-Process -FilePath $uninstaller.FullName `
+        -ArgumentList "/S -DELETE_DATA=1 _?=$($uninstaller.DirectoryName)" -Wait -NoNewWindow -PassThru
+      if ($uninstall.ExitCode -ne 0) {
+        Write-Error "Opt-in uninstall $attempt failed with exit code $($uninstall.ExitCode)"
+        exit 1
+      }
+      if (Test-Path -LiteralPath $settingsFile) {
+        Write-Error "Opt-in uninstall left the settings file"
+        exit 1
+      }
+      if (-not (Test-Path -LiteralPath $settingsMarker -PathType Leaf)) {
+        Write-Error "Opt-in uninstall removed the upgrade marker"
+        exit 1
+      }
+    }
+    Remove-Item -LiteralPath $settingsMarker
 }

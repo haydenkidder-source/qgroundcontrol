@@ -14,4 +14,8 @@ private slots:
     void _testRestoreDefaultsAfterConfigure();
     void _testRestoreDefaultsFromIdle();
     void _testInterruptConfigureWithNewRequest();
+    void _testTuningFailure_data();
+    void _testTuningFailure();
+    void _testFailedRestoreRetriedBeforeNextMode();
+    void _testUnsentTuningRequestIsNotRestored();
 };

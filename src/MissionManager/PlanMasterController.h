@@ -59,7 +59,7 @@ public:
         bool reloadRequired = false;
     };
 
-    /// True when both coordinates encode to the same MAVLink 1e7 wire integers.
+    /// Compares valid latitude and longitude at MAVLink 1e7 wire precision, ignoring altitude.
     static bool sameWirePosition(const QGeoCoordinate& first, const QGeoCoordinate& second);
 
     /// True when the rings have the same vertex count and equal wire positions from some start vertex in either

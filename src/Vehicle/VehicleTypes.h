@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 /// @file VehicleTypes.h
 /// Lightweight header containing types extracted from the Vehicle class.
 /// Including this instead of the full Vehicle.h avoids pulling in the 1400+
@@ -18,7 +20,19 @@ struct VehicleTypes
         MavCmdResultCommandResultOnly,          ///< commandResult specifies full success/fail info
         MavCmdResultFailureNoResponseToCommand, ///< No response from vehicle to command
         MavCmdResultFailureDuplicateCommand,    ///< Unable to send command since duplicate is already being waited on for response
+        MavCmdResultFailureCancelled,           ///< Interval request cancelled or rejected locally
+        MavCmdResultFailureVehicleDestroyed,    ///< Vehicle command processing shut down
     } MavCmdResultFailureCode_t;
+
+    enum class MessageIntervalPriority
+    {
+        Explicit,
+        Background
+    };
+
+    /// The final argument indicates whether the request was sent.
+    using MessageIntervalResultHandler =
+        std::function<void(const mavlink_command_ack_t&, MavCmdResultFailureCode_t, bool)>;
 
     typedef enum {
         RequestMessageNoFailure,

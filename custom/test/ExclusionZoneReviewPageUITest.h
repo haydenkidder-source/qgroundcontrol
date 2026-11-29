@@ -8,4 +8,8 @@ class ExclusionZoneReviewPageUITest : public QmlUITestBase
 
 private slots:
     void _importMessages();
+    void _pushMessages();
+
+private:
+    void _openReviewPage();
 };
