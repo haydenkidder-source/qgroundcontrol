@@ -711,42 +711,23 @@ bool ExclusionZoneController::_fenceMatches(GeoFenceManager* fenceMgr) const
         expected.count() != actual.count()) {
         return false;
     }
-    const auto samePosition = [](const QGeoCoordinate& a, const QGeoCoordinate& b) {
-        // One int32 1e7 coordinate step plus floating-point slack (~1.2 cm latitude).
-        constexpr double COORDINATE_TOLERANCE_DEGREES = 1.1e-7;
-        return qAbs(a.latitude() - b.latitude()) <= COORDINATE_TOLERANCE_DEGREES &&
-               qAbs(a.longitude() - b.longitude()) <= COORDINATE_TOLERANCE_DEGREES;
-    };
-    const auto sameShape = [&samePosition](const FenceShape& a, const FenceShape& b) {
+    const auto sameShape = [](const FenceShape& a, const FenceShape& b) {
         if (a.command != b.command || a.parameter != b.parameter || a.vertices.count() != b.vertices.count()) {
             return false;
         }
         if (a.command == MAV_CMD_NAV_FENCE_RETURN_POINT) {
             const double altitudeA = a.vertices.first().altitude();
             const double altitudeB = b.vertices.first().altitude();
-            return samePosition(a.vertices.first(), b.vertices.first()) &&
+            return PlanMasterController::sameWirePosition(a.vertices.first(), b.vertices.first()) &&
                    ((qIsNaN(altitudeA) && qIsNaN(altitudeB)) || altitudeA == altitudeB);
         }
-        const qsizetype count = a.vertices.count();
-        for (qsizetype offset = 0; offset < count; ++offset) {
-            for (int direction : {1, -1}) {
-                bool matches = true;
-                for (qsizetype j = 0; j < count; ++j) {
-                    if (!samePosition(a.vertices[j], b.vertices[(offset + direction * j + count) % count])) {
-                        matches = false;
-                        break;
-                    }
-                }
-                if (matches) {
-                    return true;
-                }
-            }
+        if (a.vertices.count() == 1) {
+            return PlanMasterController::sameWirePosition(a.vertices.first(), b.vertices.first());
         }
-        return false;
+        return PlanMasterController::sameWireRing(a.vertices, b.vertices);
     };
 
-    // Tolerance can give one shape several candidates. Find a full one-to-one matching rather than
-    // making a greedy choice that could reject an equivalent multiset solely because of its order.
+    // Match shapes one-to-one so the readback can reorder them while preserving multiplicity.
     QList<qsizetype> matchedExpected(actual.count(), -1);
     const auto match = [&](auto&& self, qsizetype index, QList<bool>& visited) -> bool {
         for (qsizetype j = 0; j < actual.count(); ++j) {

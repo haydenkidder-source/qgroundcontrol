@@ -253,7 +253,7 @@ void ExclusionZoneControllerTest::_seedFence(bool unspecifiedAltitude)
 
 void ExclusionZoneControllerTest::_stageZone(ExclusionZoneController& controller)
 {
-    // Exercise rounding of fractional MISSION_ITEM_INT steps on both firmwares.
+    // Start above the half-step boundary so truncation would send different wire integers.
     _stageZone(controller, {QGeoCoordinate(47.005000089, 8.005000089), QGeoCoordinate(47.006000089, 8.005000089),
                             QGeoCoordinate(47.006000089, 8.006000089)});
 }
@@ -1011,8 +1011,8 @@ void ExclusionZoneControllerTest::_pushVerification()
         }
         QCOMPARE(items.count(), 14);
         if (scenario == QStringLiteral("snapshot")) {
-            QVERIFY(qAbs(items[8]->param5() - 47.005000089) <= 1.1e-7);
-            QVERIFY(qAbs(items[8]->param6() - 8.005000089) <= 1.1e-7);
+            QCOMPARE(qRound(items[8]->param5() * 1e7), 470050001);
+            QCOMPARE(qRound(items[8]->param6() * 1e7), 80050001);
         }
         if (scenario == QStringLiteral("polygon-inclusion")) {
             items[0]->setCommand(MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION);
@@ -1207,6 +1207,119 @@ void ExclusionZoneControllerTest::_pushVerification()
             QVERIFY(finished.last().first().toBool());
             QCOMPARE(controller.stagedZones()->count(), 0);
         }
+    }
+}
+
+void ExclusionZoneControllerTest::_pushWireVerification_data()
+{
+    QTest::addColumn<int>("itemIndex");
+    QTest::addColumn<QPoint>("wireDelta");
+    QTest::addColumn<double>("latitudeNoise");
+
+    const auto ring = decodeExclusionRing(EXCLUSION_TEST_RING);
+    const auto& first = ring.first();
+    const auto& firstWire = EXCLUSION_TEST_RING.first();
+    QCOMPARE(static_cast<int>(first.latitude() * 1e7), firstWire.x() - 1);
+    QCOMPARE(static_cast<int>(first.longitude() * 1e7), firstWire.y() - 1);
+
+    constexpr int POLYGON_VERTEX = 0;
+    const int circleCenter = static_cast<int>(ring.count());
+    const int returnPoint = circleCenter + 1;
+    constexpr double SUB_STEP_NOISE = 2e-8;
+    QTest::newRow("polygon-latitude-one-step") << POLYGON_VERTEX << QPoint(-1, 0) << 0.0;
+    QTest::newRow("polygon-longitude-one-step") << POLYGON_VERTEX << QPoint(0, -1) << 0.0;
+    QTest::newRow("circle-latitude-one-step") << circleCenter << QPoint(-1, 0) << 0.0;
+    QTest::newRow("circle-longitude-one-step") << circleCenter << QPoint(0, -1) << 0.0;
+    QTest::newRow("return-point-one-step") << returnPoint << QPoint(-1, 0) << 0.0;
+    QTest::newRow("exact-wire-integers") << POLYGON_VERTEX << QPoint() << 0.0;
+    QTest::newRow("polygon-sub-step-noise") << POLYGON_VERTEX << QPoint() << SUB_STEP_NOISE;
+    QTest::newRow("circle-sub-step-noise") << circleCenter << QPoint() << SUB_STEP_NOISE;
+    QTest::newRow("return-point-sub-step-noise") << returnPoint << QPoint() << SUB_STEP_NOISE;
+}
+
+void ExclusionZoneControllerTest::_pushWireVerification()
+{
+    QFETCH(int, itemIndex);
+    QFETCH(QPoint, wireDelta);
+    QFETCH(double, latitudeNoise);
+
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    auto* target = vehicle();
+    QVERIFY(target);
+    QVERIFY(mockLink());
+    QTRY_VERIFY_WITH_TIMEOUT(target->initialPlanRequestComplete(), TestTimeout::longMs());
+    auto* fence = target->geoFenceManager();
+    QVERIFY(fence);
+
+    mavlink_mission_item_int_t circle{};
+    circle.command = MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION;
+    circle.frame = MAV_FRAME_GLOBAL;
+    circle.mission_type = MAV_MISSION_TYPE_FENCE;
+    circle.param1 = 25;
+    circle.x = EXCLUSION_TEST_RING.first().x();
+    circle.y = EXCLUSION_TEST_RING.first().y();
+    auto returnPoint = circle;
+    returnPoint.command = MAV_CMD_NAV_FENCE_RETURN_POINT;
+    returnPoint.frame = MAV_FRAME_GLOBAL_RELATIVE_ALT;
+    returnPoint.param1 = 0;
+    returnPoint.z = 50;
+    mockLink()->setFenceItems({circle, returnPoint});
+
+    QList<mavlink_mission_item_int_t> expectedUpload;
+    appendExclusionFenceRing(expectedUpload, EXCLUSION_TEST_RING, MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION);
+    expectedUpload.append(circle);
+    expectedUpload.append(returnPoint);
+
+    ExclusionZoneController controller;
+    controller.setTargetVehicle(target);
+    _stageZone(controller, decodeExclusionRing(EXCLUSION_TEST_RING));
+    QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
+    QSignalSpy sends(fence, &GeoFenceManager::sendComplete);
+    QSignalSpy loads(fence, &GeoFenceManager::loadComplete);
+    connect(fence, &GeoFenceManager::sendComplete, &controller, [&](bool error) {
+        QVERIFY(!error);
+        auto items = mockLink()->fenceItems();
+        compareExclusionFenceItems(items, expectedUpload);
+        QVERIFY(!QTest::currentTestFailed());
+        if (!wireDelta.isNull()) {
+            items[itemIndex].x += wireDelta.x();
+            items[itemIndex].y += wireDelta.y();
+            mockLink()->setFenceItems(items);
+        }
+    });
+    connect(fence, &GeoFenceManager::loadComplete, &controller, [&]() {
+        if (sends.isEmpty()) {
+            return;
+        }
+        const auto& items = fence->missionItems();
+        QCOMPARE(items.count(), expectedUpload.count());
+        auto* item = items.at(itemIndex);
+        if (latitudeNoise != 0.0) {
+            // Sub-step noise can only be injected after decoding MISSION_ITEM_INT.
+            const double decodedLatitude = item->param5();
+            item->setParam5(decodedLatitude + latitudeNoise);
+            QVERIFY(item->param5() > decodedLatitude);
+        }
+        const auto& sent = expectedUpload.at(itemIndex);
+        QCOMPARE(qRound(item->param5() * 1e7), sent.x + wireDelta.x());
+        QCOMPARE(qRound(item->param6() * 1e7), sent.y + wireDelta.y());
+    });
+
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
+    QCOMPARE(sends.count(), 1);
+    QCOMPARE(loads.count(), 2);
+    const bool verified = wireDelta.isNull();
+    QCOMPARE(finished.first().at(0).toBool(), verified);
+    QCOMPARE(controller.stagedZones()->count(), verified ? 0 : 1);
+    QCOMPARE(controller.approvedCount(), verified ? 0 : 1);
+    const QString message = finished.first().at(1).toString();
+    if (verified) {
+        QVERIFY(message.startsWith(QStringLiteral("The vehicle fence was verified.")));
+    } else {
+        QCOMPARE(message, QStringLiteral("The fence read back from the vehicle does not match the fence sent."
+                                         " The zones may be on the vehicle, but installation could not be verified."
+                                         " Read the fence back in Plan view before relying on it."));
     }
 }
 
