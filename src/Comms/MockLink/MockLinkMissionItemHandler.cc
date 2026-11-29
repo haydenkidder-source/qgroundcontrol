@@ -4,6 +4,7 @@
 
 #include "MAVLinkProtocol.h"
 #include "MockLink.h"
+#include "PlanManager.h"
 #include "QGCLoggingCategory.h"
 
 QGC_LOGGING_CATEGORY(MockLinkMissionItemHandlerLog, "Comms.MockLink.MockLinkMissionItemHandler")
@@ -20,6 +21,9 @@ MockLinkMissionItemHandler::MockLinkMissionItemHandler(MockLink *mockLink)
     }
 
     (void) connect(&_missionItemResponseTimer, &QTimer::timeout, this, &MockLinkMissionItemHandler::_missionItemResponseTimeout);
+    _delayedWriteRequestTimer.setSingleShot(true);
+    _delayedWriteRequestTimer.setTimerType(Qt::PreciseTimer);
+    connect(&_delayedWriteRequestTimer, &QTimer::timeout, this, [this] { _requestNextMissionItem(1); });
 }
 
 MockLinkMissionItemHandler::~MockLinkMissionItemHandler()
@@ -236,6 +240,11 @@ void MockLinkMissionItemHandler::_handleMissionRequest(const mavlink_message_t &
         return;
     }
 
+    const bool delayResponse = _failureMode == FailReadRequest1Delayed && request.seq == 1;
+    if (delayResponse && !_failReadRequest1FirstResponse) {
+        return;
+    }
+
     _requestType = static_cast<MAV_MISSION_TYPE>(request.mission_type);
 
     // FIXME: Track whether all items are requested, or requested in sequence
@@ -296,11 +305,23 @@ void MockLinkMissionItemHandler::_handleMissionRequest(const mavlink_message_t &
         _requestType
     );
 
-    _mockLink->respondWithMavlinkMessage(responseMsg);
+    if (delayResponse) {
+        _failReadRequest1FirstResponse = false;
+        // The original fixed timer had six 10 ms waits, including the initial request.
+        constexpr int delayMs = 12 * PlanManager::kTestMissionItemTimeoutMs;
+        QTimer::singleShot(delayMs, Qt::PreciseTimer, this, [this, responseMsg] {
+            if (_failureMode == FailReadRequest1Delayed) {
+                _mockLink->respondWithMavlinkMessage(responseMsg);
+            }
+        });
+    } else {
+        _mockLink->respondWithMavlinkMessage(responseMsg);
+    }
 }
 
 void MockLinkMissionItemHandler::_handleMissionCount(const mavlink_message_t &msg)
 {
+    _delayedWriteRequestTimer.stop();
     mavlink_mission_count_t missionCount{};
     mavlink_msg_mission_count_decode(&msg, &missionCount);
 
@@ -334,6 +355,11 @@ void MockLinkMissionItemHandler::_handleMissionCount(const mavlink_message_t &ms
         return;
     }
 
+    if (_failureMode == FailWriteItem1DroppedThenRestartErrorAck && !_failWriteItem1FirstResponse) {
+        _sendAck(_failureAckResult);
+        return;
+    }
+
     if (_writeSequenceCount == 0) {
         if (_failureMode != FailWriteFinalAckNoResponse) {
             _sendAck(_failureMode == FailWriteFinalAckErrorAck ? MAV_MISSION_ERROR : MAV_MISSION_ACCEPTED);
@@ -363,6 +389,16 @@ void MockLinkMissionItemHandler::_requestNextMissionItem(int sequenceNumber)
 
     if ((_failureMode == FailWriteRequest1NoResponse) && (sequenceNumber == 1)) {
         qCDebug(MockLinkMissionItemHandlerLog) << "_requestNextMissionItem not responding due to failure mode FailWriteRequest1NoResponse";
+        return;
+    }
+
+    if (_failureMode == FailWriteRequest1Delayed && sequenceNumber == 1 && _failWriteRequest1FirstResponse) {
+        _failWriteRequest1FirstResponse = false;
+        _delayedWriteRequestTimer.start(13 * PlanManager::kTestAckTimeoutMs / 10);
+        return;
+    }
+
+    if (_failureMode == FailWriteItem1DroppedThenRestartErrorAck && sequenceNumber == 2) {
         return;
     }
 
@@ -461,7 +497,15 @@ void MockLinkMissionItemHandler::_handleMissionItem(const mavlink_message_t &msg
         return;
     }
     if (seq != _writeSequenceIndex) {
-        _sendAck(MAV_MISSION_ERROR);
+        const bool lateDuplicate = _failureMode == FailWriteItem1DuplicateNak && seq == 1 && _writeSequenceIndex == 2;
+        _sendAck(lateDuplicate ? MAV_MISSION_INVALID_SEQUENCE : MAV_MISSION_ERROR);
+        return;
+    }
+
+    if ((_failureMode == FailWriteItem1Dropped || _failureMode == FailWriteItem1DroppedThenRestartErrorAck) &&
+        seq == 1 && _failWriteItem1FirstResponse) {
+        _failWriteItem1FirstResponse = false;
+        _requestNextMissionItem(seq);
         return;
     }
 
@@ -488,6 +532,9 @@ void MockLinkMissionItemHandler::_handleMissionItem(const mavlink_message_t &msg
             _sendAck(MAV_MISSION_ACCEPTED);
         } else {
             _requestNextMissionItem(_writeSequenceIndex);
+            if (_failureMode == FailWriteItem1DuplicateNak && _writeSequenceIndex == 1 && _writeSequenceCount > 2) {
+                _requestNextMissionItem(_writeSequenceIndex);
+            }
         }
 
         return;
@@ -527,13 +574,16 @@ void MockLinkMissionItemHandler::sendUnexpectedMissionRequest()
 
 void MockLinkMissionItemHandler::setFailureMode(FailureMode_t failureMode, MAV_MISSION_RESULT failureAckResult)
 {
+    _delayedWriteRequestTimer.stop();
     _failureMode = failureMode;
     _failureAckResult = failureAckResult;
     _failWriteRequest1FirstResponse = true;
     _failWriteFinalAckFirstResponse = true;
+    _failWriteItem1FirstResponse = true;
 }
 
 void MockLinkMissionItemHandler::shutdown()
 {
     _missionItemResponseTimer.stop();
+    _delayedWriteRequestTimer.stop();
 }

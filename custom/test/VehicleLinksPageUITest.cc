@@ -8,6 +8,7 @@
 #include <QtCore/QSettings>
 #include <QtCore/qscopeguard.h>
 #include <QtQml/QQmlApplicationEngine>
+#include <QtQml/QQmlIncubationController>
 #include <QtQuick/QQuickItem>
 #include <QtQuick/QQuickWindow>
 #include <QtTest/QSignalSpy>
@@ -630,7 +631,15 @@ void VehicleLinksPageUITest::_customLinkEditor()
     QPointer<LinkConfiguration> second = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
     QVERIFY(second);
     QSignalSpy secondDestroyed(second, &QObject::destroyed);
-    QVERIFY(QMetaObject::invokeMethod(type, "activated", Q_ARG(int, firstType)));
+    {
+        // The replacement editor must be ready even when the render loop cannot advance incubation.
+        QQmlIncubationController pausedIncubation;
+        auto* const previousController = _engine->incubationController();
+        _engine->setIncubationController(&pausedIncubation);
+        const auto restoreController = qScopeGuard([&] { _engine->setIncubationController(previousController); });
+        QVERIFY(QMetaObject::invokeMethod(type, "activated", Q_ARG(int, firstType)));
+        QVERIFY(initialLoader->property("item").value<QObject*>());
+    }
     QTRY_VERIFY_WITH_TIMEOUT(second.isNull(), TestTimeout::shortMs());
     QCOMPARE(secondDestroyed.count(), 1);
     QPointer<LinkConfiguration> current = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
@@ -826,7 +835,12 @@ void VehicleLinksPageUITest::_vehicleCommunicationLossChangesLive()
         },
         [this](QPointer<MockLink> link, Vehicle* vehicle) {
             QVERIFY(link && vehicle);
-            _roles()->addEntry(vehicle->id(), QStringLiteral("Rover"), QString(), 0);
+            auto* roles = _roles();
+            QVERIFY(roles);
+            roles->addEntry(vehicle->id(), QStringLiteral("Rover"), QString(), 0);
+            roles->addLink(0, QStringLiteral("Radio"), QStringLiteral("Comm loss status"));
+            roles->addLink(0, QStringLiteral("Backup"), QStringLiteral("Backup"));
+            roles->setLinkPreferred(0, 0, true);
             QVERIFY(_openPage());
             QQuickItem* const status = findVisibleItemScrolled(QStringLiteral("vehicleConnection_211"),
                                                                QStringLiteral("vehicleLinksFlickable"));
@@ -834,16 +848,27 @@ void VehicleLinksPageUITest::_vehicleCommunicationLossChangesLive()
             QGCPalette palette;
             QCOMPARE(status->property("text").toString(), QStringLiteral("Vehicle connected"));
             QCOMPARE(status->property("color").value<QColor>(), palette.colorGreen());
+            QQuickItem* const returnStatus = _requireItem(QStringLiteral("vehicleReturnStatus_211"));
+            QVERIFY(returnStatus);
+            QTRY_VERIFY_WITH_TIMEOUT(returnStatus->isVisible(), TestTimeout::shortMs());
+            QCOMPARE(returnStatus->property("text").toString(),
+                     QStringLiteral("Using Comm loss status, the preferred link."));
             link->setCommLost(true);
             link->waitForWorkerIdle();
             QCoreApplication::sendPostedEvents();
             QTRY_COMPARE_WITH_TIMEOUT(status->property("text").toString(), QStringLiteral("Communication lost"),
                                       VehicleLinkManager::kTestCommLostDetectionTimeoutMs);
             QCOMPARE(status->property("color").value<QColor>(), palette.warningText());
+            QCOMPARE(vehicle->vehicleLinkManager()->primaryLinkName(), QStringLiteral("Comm loss status"));
+            QTRY_COMPARE_WITH_TIMEOUT(returnStatus->property("text").toString(),
+                                      QStringLiteral("Comm loss status has no communication."), TestTimeout::shortMs());
             link->setCommLost(false);
             QTRY_COMPARE_WITH_TIMEOUT(status->property("text").toString(), QStringLiteral("Vehicle connected"),
                                       VehicleLinkManager::kTestCommLostDetectionTimeoutMs);
             QCOMPARE(status->property("color").value<QColor>(), palette.colorGreen());
+            QTRY_COMPARE_WITH_TIMEOUT(returnStatus->property("text").toString(),
+                                      QStringLiteral("Using Comm loss status, the preferred link."),
+                                      TestTimeout::shortMs());
         });
 }
 
@@ -1048,18 +1073,15 @@ void VehicleLinksPageUITest::_preferredAndStatusTagsFollowVehicle()
             QVERIFY(secondary);
             auto* links = vehicle->vehicleLinkManager();
             QTRY_COMPARE_WITH_TIMEOUT(links->linkNames().size(), 2, TestTimeout::longMs());
-            auto config = std::make_shared<MockConfiguration>(QStringLiteral("UI UDP"));
+            auto* config = new MockConfiguration(QStringLiteral("UI UDP"));
             config->setDynamic(true);
             config->setIncrementVehicleId(false);
             config->setSystemId(requestedSysid);
-            SharedLinkConfigurationPtr sharedConfig = config;
-            QVERIFY(LinkManager::instance()->createConnectedLink(sharedConfig));
+            auto* manager = LinkManager::instance();
+            auto sharedConfig = manager->addConfiguration(config);
+            const auto removePreferred = qScopeGuard([manager, config] { manager->removeConfiguration(config); });
+            QVERIFY(manager->createConnectedLink(sharedConfig));
             QPointer<MockLink> preferred = qobject_cast<MockLink*>(config->link());
-            const auto disconnectPreferred = qScopeGuard([&preferred]() {
-                if (preferred) {
-                    preferred->disconnect();
-                }
-            });
             QVERIFY(preferred);
             QCOMPARE(preferred->vehicleId(), backup->vehicleId());
             QTRY_COMPARE_WITH_TIMEOUT(links->linkNames().size(), 3, TestTimeout::longMs());
@@ -1099,8 +1121,7 @@ void VehicleLinksPageUITest::_preferredAndStatusTagsFollowVehicle()
             QQuickItem* const otherPrimary = _requireItem(QStringLiteral("vehicleLinkPrimary_%1_0").arg(otherSysid));
             QQuickItem* const otherLost = _requireItem(QStringLiteral("vehicleLinkLost_%1_0").arg(otherSysid));
             QVERIFY(firstPrimary && secondPrimary && secondLost && otherPrimary && otherLost);
-            const auto checkAmbiguousTag = [this](QQuickItem* tag, const QString& name) {
-                auto* const manager = LinkManager::instance();
+            const auto checkAmbiguousTag = [manager](QQuickItem* tag, const QString& name) {
                 const auto first = manager->addConfiguration(new UDPConfiguration(name));
                 const auto second = manager->addConfiguration(new UDPConfiguration(name));
                 const auto cleanup = qScopeGuard([&] {
@@ -1171,6 +1192,12 @@ void VehicleLinksPageUITest::_preferredAndStatusTagsFollowVehicle()
             preference->evaluateForTesting(18);
             QTRY_VERIFY_WITH_TIMEOUT(secondPrimary->isVisible(), TestTimeout::shortMs());
 
+            config->setName(QStringLiteral("UI UDP renamed"));
+            QTRY_COMPARE_WITH_TIMEOUT(returnStatus->property("text").toString(),
+                                      QStringLiteral("Using UI UDP renamed, the preferred link."),
+                                      TestTimeout::shortMs());
+            QTRY_VERIFY_WITH_TIMEOUT(secondPrimary->isVisible(), TestTimeout::shortMs());
+
             QQuickItem* const hold = _requireItem(QStringLiteral("failbackHoldSeconds"));
             QVERIFY(hold);
             QVERIFY(hold->setProperty("text", QStringLiteral("30")));
@@ -1182,7 +1209,7 @@ void VehicleLinksPageUITest::_preferredAndStatusTagsFollowVehicle()
             QQuickItem* const notAttached = _requireItem(QStringLiteral("vehicleLinkNotAttached_%1_1").arg(sysid));
             QVERIFY(notAttached);
             QTRY_VERIFY_WITH_TIMEOUT(notAttached->isVisible(), TestTimeout::shortMs());
-            checkAmbiguousTag(notAttached, QStringLiteral("UI UDP"));
+            checkAmbiguousTag(notAttached, QStringLiteral("UI UDP renamed"));
             QVERIFY(!QTest::currentTestFailed());
             QTRY_VERIFY_WITH_TIMEOUT(notAttached->isVisible(), TestTimeout::shortMs());
             QCOMPARE(notAttached->property("text").toString(), QStringLiteral("Not connected to this vehicle"));

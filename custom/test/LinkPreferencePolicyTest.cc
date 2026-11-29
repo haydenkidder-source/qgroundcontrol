@@ -75,38 +75,29 @@ void LinkPreferencePolicyTest::_initialSettleOutlastsLossDetection()
 
 void LinkPreferencePolicyTest::_transferActive_data()
 {
-    QTest::addColumn<bool>("parametersReady");
-    QTest::addColumn<bool>("pendingWrites");
-    QTest::addColumn<bool>("loadProgressActive");
+    QTest::addColumn<bool>("parameterTransferActive");
     QTest::addColumn<bool>("missionBusy");
     QTest::addColumn<bool>("fenceBusy");
     QTest::addColumn<bool>("rallyBusy");
     QTest::addColumn<bool>("signingPending");
     QTest::addColumn<bool>("active");
-    QTest::newRow("armed-or-failed-download") << false << false << false << false << false << false << false << false;
-    QTest::newRow("ready-idle") << true << false << false << false << false << false << false << false;
-    QTest::newRow("parameter-write") << false << true << false << false << false << false << false << true;
-    QTest::newRow("parameter-load") << false << false << true << false << false << false << false << true;
-    QTest::newRow("ready-but-loading") << true << false << true << false << false << false << false << true;
-    QTest::newRow("mission") << false << false << false << true << false << false << false << true;
-    QTest::newRow("fence") << false << false << false << false << true << false << false << true;
-    QTest::newRow("rally") << false << false << false << false << false << true << false << true;
-    QTest::newRow("signing") << false << false << false << false << false << false << true << true;
+    QTest::newRow("idle") << false << false << false << false << false << false;
+    QTest::newRow("full-parameter-refresh") << true << false << false << false << false << true;
+    QTest::newRow("mission") << false << true << false << false << false << true;
+    QTest::newRow("fence") << false << false << true << false << false << true;
+    QTest::newRow("rally") << false << false << false << true << false << true;
+    QTest::newRow("signing") << false << false << false << false << true << true;
 }
 
 void LinkPreferencePolicyTest::_transferActive()
 {
-    QFETCH(bool, parametersReady);
-    QFETCH(bool, pendingWrites);
-    QFETCH(bool, loadProgressActive);
+    QFETCH(bool, parameterTransferActive);
     QFETCH(bool, missionBusy);
     QFETCH(bool, fenceBusy);
     QFETCH(bool, rallyBusy);
     QFETCH(bool, signingPending);
     QFETCH(bool, active);
-    const LinkPreferencePolicy::TransferFlags flags{.parametersReady = parametersReady,
-                                                    .pendingWrites = pendingWrites,
-                                                    .loadProgressActive = loadProgressActive,
+    const LinkPreferencePolicy::TransferFlags flags{.parameterTransferActive = parameterTransferActive,
                                                     .missionBusy = missionBusy,
                                                     .fenceBusy = fenceBusy,
                                                     .rallyBusy = rallyBusy,
@@ -120,6 +111,10 @@ void LinkPreferencePolicyTest::_transferActive()
     QCOMPARE(policy.status(state, 3).gate,
              active ? LinkPreferencePolicy::Gate::PausedForTransfer : LinkPreferencePolicy::Gate::Ready);
     QCOMPARE(policy.evaluate(state, 3), active ? QString() : state.preferredName);
+    if (active) {
+        state.transferActive = LinkPreferencePolicy::transferActive({});
+        QCOMPARE(policy.evaluate(state, 3), state.preferredName);
+    }
 }
 
 void LinkPreferencePolicyTest::_debugState()
@@ -151,6 +146,7 @@ void LinkPreferencePolicyTest::_statusAndDecision_data()
     row("not-attached", LinkPreferencePolicy::Gate::NotAttached);
     row("on-preferred", LinkPreferencePolicy::Gate::OnPreferred);
     row("preferred-down", LinkPreferencePolicy::Gate::PreferredDown);
+    row("preferred-primary-down", LinkPreferencePolicy::Gate::PreferredDown);
     row("initial-hold-minus-one", LinkPreferencePolicy::Gate::Waiting, 5999, 1);
     row("initial-hold", LinkPreferencePolicy::Gate::Ready);
     row("return-hold-minus-one", LinkPreferencePolicy::Gate::Waiting, 60001, 1);
@@ -191,8 +187,11 @@ void LinkPreferencePolicyTest::_statusAndDecision()
         state.linkStatuses.removeLast();
     } else if (scenario == QStringLiteral("on-preferred")) {
         state.primaryName = state.preferredName;
-    } else if (scenario == QStringLiteral("preferred-down")) {
+    } else if (scenario == QStringLiteral("preferred-down") || scenario == QStringLiteral("preferred-primary-down")) {
         state.linkStatuses[1] = QStringLiteral("lost");
+        if (scenario == QStringLiteral("preferred-primary-down")) {
+            state.primaryName = state.preferredName;
+        }
     } else if (scenario == QStringLiteral("waiting-for-connect") ||
                scenario == QStringLiteral("waiting-before-connect")) {
         state.initialConnectDone = false;

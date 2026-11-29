@@ -515,6 +515,11 @@ AnalyzePage {
                             function onPrimaryLinkChanged() { Qt.callLater(entrySection._refreshLinkState) }
                         }
 
+                        Connections {
+                            target: _controller
+                            function onLinkConfigurationRenamed() { Qt.callLater(entrySection._refreshLinkState) }
+                        }
+
                         Component.onCompleted: Qt.callLater(_refreshLinkState)
                     }
                 }
@@ -705,7 +710,8 @@ AnalyzePage {
                     objectName:     "customLinkSettingsLoader"
                     source:         editingConfig && editingConfig.settingsURL ?
                                         "qrc:/qml/QGroundControl/AppSettings/" + editingConfig.settingsURL : ""
-                    asynchronous:   true
+                    // Let deactivation clear a completed item's bindings before editingConfig changes.
+                    asynchronous:   false
 
                     property var subEditConfig:         editingConfig
                     property int _firstColumnWidth:     ScreenTools.defaultFontPixelWidth * 12

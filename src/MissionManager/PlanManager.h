@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 #include <QtCore/QObject>
@@ -70,13 +71,16 @@ public:
     // These values are public so the unit test can set appropriate signal wait times
     // When passively waiting for a mission process, use a longer timeout.
     static constexpr int _ackTimeoutMilliseconds = 1500;
-    // When actively retrying to request mission items, use a shorter timeout instead.
+    static constexpr int _uploadRequestTimeoutMilliseconds = 3000;
     static constexpr int _retryTimeoutMilliseconds = 250;
     static constexpr int _maxRetryCount = 5;
     static constexpr int _maxUploadRestartCount = 5;
 
-    /// Ack timeout used in unit tests (much shorter for faster tests)
+    /// Scaled timeouts used in unit tests.
     static constexpr int kTestAckTimeoutMs = 50;
+    static constexpr int kTestUploadRequestTimeoutMs =
+        _uploadRequestTimeoutMilliseconds * kTestAckTimeoutMs / _ackTimeoutMilliseconds;
+    static constexpr int kTestMissionItemTimeoutMs = 10;
 
 signals:
     void newMissionItemsAvailable   (bool removeAllRequested);
@@ -147,6 +151,7 @@ protected:
     int                 _retryCount;
     int _uploadRestartCount = 0;      ///< Shared by missing-request and final-ACK recovery
     bool _uploadRequestSeen = false;  ///< The vehicle requested an item since the last MISSION_COUNT was sent
+    bool _uploadItemResent = false;   ///< An item was sent twice since the last MISSION_COUNT
     bool _uploadRequiresReadback = false;
 
     TransactionType_t   _transactionInProgress;
@@ -163,4 +168,8 @@ protected:
 
 private:
     void _setTransactionInProgress(TransactionType_t type);
+
+    // Wait after each retransmission, in addition to the initial wait for the item.
+    static constexpr std::array _missionItemRetryTimeoutsMilliseconds{_retryTimeoutMilliseconds, 500, 1000, 1500, 2000};
+    static_assert(_missionItemRetryTimeoutsMilliseconds.size() == _maxRetryCount);
 };

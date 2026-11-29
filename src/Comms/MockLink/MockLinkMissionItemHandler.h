@@ -58,6 +58,11 @@ public:
         FailWriteRestartEarlyAck,                 // Drop a mid-upload request, then ACK the restart before any items
         FailWriteFinalAckErrorAck,                // Send an error as the final MISSION_ACK
         FailWriteFinalAckMissingRequests,         // Send the MISSION_ACK before all items have been requested
+        FailReadRequest1Delayed,                  // Delay the first answer for item 1 and suppress retry answers
+        FailWriteRequest1Delayed,                 // Delay the first request for item 1
+        FailWriteItem1Dropped,                    // Discard the first item 1 and request it again
+        FailWriteItem1DuplicateNak,               // Request item 1 twice and NAK the late copy
+        FailWriteItem1DroppedThenRestartErrorAck,
     };
 
     /// Sets a failure mode for unit testing
@@ -77,6 +82,7 @@ public:
     /// Reset the state of the MissionItemHandler to no items, no transactions in progress.
     void reset()
     {
+        _delayedWriteRequestTimer.stop();
         _missionItems.clear();
         _fenceItems.clear();
         _rallyItems.clear();
@@ -88,6 +94,7 @@ public:
         _failWriteMissionCountFirstResponse = true;
         _failWriteRequest1FirstResponse = true;
         _failWriteFinalAckFirstResponse = true;
+        _failWriteItem1FirstResponse = true;
     }
 
     /// Test-only: seeds a simple multirotor mission (takeoff, waypoint, RTL) so that a
@@ -136,6 +143,7 @@ private:
     MissionItemList_t _rallyItems;
 
     QTimer _missionItemResponseTimer;
+    QTimer _delayedWriteRequestTimer;
     FailureMode_t _failureMode = FailNone;
     MAV_MISSION_RESULT _failureAckResult;
     bool _sendHomePositionOnEmptyList = false;
@@ -144,5 +152,6 @@ private:
     bool _failWriteMissionCountFirstResponse = true;
     bool _failWriteRequest1FirstResponse = true;
     bool _failWriteFinalAckFirstResponse = true;
+    bool _failWriteItem1FirstResponse = true;
     QMap<MAV_MISSION_TYPE, int> _requestListCounts;
 };

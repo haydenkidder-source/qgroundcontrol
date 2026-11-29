@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QList>
 #include <QtCore/QMap>
 #include <QtCore/QObject>
@@ -97,6 +98,9 @@ public:
 
     bool pendingWrites() const;
 
+    /// Returns whether a parameter transfer or the refresh reply grace window is active.
+    bool parameterTransferActive() const;
+
     /// While suppressed, writes to reboot-required parameters still latch Vehicle::rebootRequired but skip the
     /// reboot notice, so a page can present the reboot state itself. Calls nest and must be balanced.
     void suppressRebootMessage();
@@ -130,6 +134,8 @@ public:
     static constexpr int kTestHashCheckTimeoutMs = 200;             ///< Shortened _HASH_CHECK timeout in unit tests (MockLink responds instantly)
     static constexpr int kParamRequestListTimeoutMs = 5000;        ///< Timeout for PARAM_REQUEST_LIST response
     static constexpr int kTestInitialRequestIntervalMs = 500;       ///< Timer interval for initial request in test mode
+    static constexpr int kRefreshReplyGraceMs = 3000;
+    static constexpr int kTestRefreshReplyGraceMs = 500;
     /// Maximum time to wait for initial request retries to exhaust in tests
     static constexpr int kTestMaxInitialRequestTimeMs = (kMaxInitialRequestListRetry + 1) * kTestInitialRequestIntervalMs + 1000;
 
@@ -266,6 +272,7 @@ private:
     QTimer _hashCheckTimer;
     QTimer _paramRequestListTimer;
     QTimer _waitingParamTimeoutTimer;
+    QElapsedTimer _refreshRequested;
 
     Fact _defaultFact;   ///< Used to return default fact, when parameter not found
 

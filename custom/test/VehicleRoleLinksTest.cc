@@ -7,12 +7,16 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QPointer>
 #include <QtCore/QRegularExpression>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QSettings>
+#include <QtTest/QSignalSpy>
 
 #include "AppSettings.h"
+#include "LinkManager.h"
 #include "MockLink.h"
 #include "QmlObjectListModel.h"
 #include "SettingsManager.h"
+#include "UDPLink.h"
 #include "VehicleRoleController.h"
 #include "VehicleSystemIdTestData.h"
 
@@ -229,6 +233,82 @@ void VehicleRoleLinksTest::_preferredLinksPersistAndStayUnique()
     QCOMPARE(reloaded.failbackHoldSeconds(), 300);
     QVERIFY(reloaded.preferredLinkConfigNameForSysid(sysid).isEmpty());
     QCOMPARE(reloaded.preferredLinkConfigNameForSysid(otherSysid), QStringLiteral("Plane UDP"));
+}
+
+void VehicleRoleLinksTest::_configurationRenamePreferences_data()
+{
+    QTest::addColumn<bool>("preferred");
+    QTest::addColumn<bool>("oldNameInUse");
+    QTest::addColumn<bool>("newNameInUse");
+    QTest::newRow("preferred") << true << false << false;
+    QTest::newRow("duplicate-destination") << true << false << true;
+    QTest::newRow("ambiguous-source") << true << true << false;
+    QTest::newRow("not-preferred") << false << false << false;
+}
+
+void VehicleRoleLinksTest::_configurationRenamePreferences()
+{
+    QFETCH(bool, preferred);
+    QFETCH(bool, oldNameInUse);
+    QFETCH(bool, newNameInUse);
+    const QString oldName = QStringLiteral("Radio");
+    const QString newName = QStringLiteral("Renamed radio");
+    const QString backupName = QStringLiteral("Backup");
+    auto* manager = linkManager();
+    QList<SharedLinkConfigurationPtr> configs;
+    const auto removeConfigs = qScopeGuard([&] {
+        for (const auto& config : configs) {
+            manager->removeConfiguration(config.get());
+        }
+    });
+    const auto addConfig = [&](const QString& name) {
+        auto* config = new UDPConfiguration(name);
+        config->setDynamic(true);
+        configs.append(manager->addConfiguration(config));
+        return config;
+    };
+    auto* renamed = addConfig(oldName);
+    VehicleRoleController roles;
+    if (oldNameInUse) {
+        addConfig(oldName);
+    }
+    if (newNameInUse) {
+        addConfig(newName);
+    }
+    for (const quint32 sysid : {1U, 257U}) {
+        const int index = roles.roleEntries()->count();
+        roles.addEntry(sysid, QStringLiteral("Rover"), {}, 0);
+        roles.addLink(index, oldName, oldName);
+        roles.addLink(index, backupName, backupName);
+        roles.setLinkPreferred(index, preferred ? 0 : 1, true);
+        QCOMPARE(roles.preferredLinkConfigNameForSysid(sysid), preferred ? oldName : backupName);
+    }
+
+    QSignalSpy changes(&roles, &VehicleRoleController::linkPreferencesChanged);
+    if (newNameInUse) {
+        auto* edited = manager->startConfigurationEditing(renamed);
+        QVERIFY(edited);
+        edited->setName(newName);
+        const bool accepted = manager->endConfigurationEditing(renamed, edited);
+        if (!accepted) {
+            manager->cancelConfigurationEditing(edited);
+        }
+        QVERIFY(!accepted);
+        QCOMPARE(renamed->name(), oldName);
+    }
+    // Direct renames can bypass the editor's name validation.
+    renamed->setName(newName);
+    const bool migrated = preferred && !oldNameInUse && !newNameInUse;
+    const QString expectedAssociation = migrated ? newName : oldName;
+    const QString expectedPreference = preferred ? expectedAssociation : backupName;
+    QCOMPARE(changes.count(), migrated ? 1 : 0);
+    VehicleRoleController loaded;
+    for (const quint32 sysid : {1U, 257U}) {
+        QCOMPARE(roles.preferredLinkConfigNameForSysid(sysid), expectedPreference);
+        QCOMPARE(loaded.preferredLinkConfigNameForSysid(sysid), expectedPreference);
+        QCOMPARE(roles.linksForSysid(sysid)->value<VehicleRoleLinkEntry*>(0)->linkConfigName(), expectedAssociation);
+        QCOMPARE(loaded.linksForSysid(sysid)->value<VehicleRoleLinkEntry*>(0)->linkConfigName(), expectedAssociation);
+    }
 }
 
 void VehicleRoleLinksTest::_loadPreferences_data()

@@ -11,6 +11,7 @@
 #include <QtCore/QStringList>
 #include <QtQmlIntegration/QtQmlIntegration>
 
+class LinkConfiguration;
 class LinkPreferenceController;
 class QmlObjectListModel;
 class Vehicle;
@@ -228,6 +229,7 @@ public:
 
 signals:
     void linkPreferencesChanged();
+    void linkConfigurationRenamed(const QString& oldName, const QString& newName, bool unambiguous);
     void failbackHoldSecondsChanged();
     void linkReturnStatusChanged();
     void persistenceErrorChanged();
@@ -243,6 +245,8 @@ private:
     void _setPersistenceError(const QString& error);
     void _load();
     void _save();
+    void _watchLinkConfiguration(LinkConfiguration* config);
+    void _linkConfigurationRenamed(const QString& oldName, const QString& newName);
     int _indexForSysid(quint32 sysid) const;
     VehicleRoleLinkEntry* _linkAt(int index, int linkIndex) const;
 
