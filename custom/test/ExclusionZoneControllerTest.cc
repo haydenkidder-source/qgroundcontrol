@@ -2,6 +2,7 @@
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
+#include <QtCore/QPoint>
 #include <QtCore/QRegularExpression>
 #include <QtTest/QSignalSpy>
 
@@ -64,6 +65,52 @@ QString writeExclusionShp(const QString& path, bool multipart)
     QFile prj(path.left(path.size() - 4) + QStringLiteral(".prj"));
     const QByteArray projection("GEOGCS[\"GCS_WGS_1984\",");
     return written && prj.open(QIODevice::WriteOnly) && prj.write(projection) == projection.size() ? path : QString();
+}
+
+using ExclusionWireRing = QList<QPoint>;
+
+const ExclusionWireRing EXCLUSION_TEST_RING{
+    {470050000, 80050000}, {470060002, 80050000}, {470060002, 80060002}, {470050000, 80060002}};
+
+QList<QGeoCoordinate> decodeExclusionRing(const ExclusionWireRing& ring)
+{
+    QList<QGeoCoordinate> vertices;
+    for (const QPoint& vertex : ring) {
+        vertices.append(QGeoCoordinate(vertex.x() * 1e-7, vertex.y() * 1e-7));
+    }
+    return vertices;
+}
+
+void appendExclusionFenceRing(QList<mavlink_mission_item_int_t>& items, const ExclusionWireRing& ring, MAV_CMD command)
+{
+    for (const QPoint& vertex : ring) {
+        mavlink_mission_item_int_t item{};
+        item.param1 = static_cast<float>(ring.count());
+        item.x = vertex.x();
+        item.y = vertex.y();
+        item.command = command;
+        item.frame = MAV_FRAME_GLOBAL;
+        item.mission_type = MAV_MISSION_TYPE_FENCE;
+        items.append(item);
+    }
+}
+
+void compareExclusionFenceItems(const QList<mavlink_mission_item_int_t>& actual,
+                                const QList<mavlink_mission_item_int_t>& expected)
+{
+    QCOMPARE(actual.count(), expected.count());
+    for (qsizetype i = 0; i < expected.count(); ++i) {
+        QCOMPARE(actual[i].command, expected[i].command);
+        QCOMPARE(actual[i].frame, expected[i].frame);
+        QCOMPARE(actual[i].mission_type, expected[i].mission_type);
+        QCOMPARE(actual[i].param1, expected[i].param1);
+        QCOMPARE(actual[i].param2, expected[i].param2);
+        QCOMPARE(actual[i].param3, expected[i].param3);
+        QCOMPARE(actual[i].param4, expected[i].param4);
+        QCOMPARE(actual[i].x, expected[i].x);
+        QCOMPARE(actual[i].y, expected[i].y);
+        QCOMPARE(actual[i].z, expected[i].z);
+    }
 }
 
 }  // namespace
@@ -206,12 +253,16 @@ void ExclusionZoneControllerTest::_seedFence(bool unspecifiedAltitude)
 
 void ExclusionZoneControllerTest::_stageZone(ExclusionZoneController& controller)
 {
+    // Exercise rounding of fractional MISSION_ITEM_INT steps on both firmwares.
+    _stageZone(controller, {QGeoCoordinate(47.005000089, 8.005000089), QGeoCoordinate(47.006000089, 8.005000089),
+                            QGeoCoordinate(47.006000089, 8.006000089)});
+}
+
+void ExclusionZoneControllerTest::_stageZone(ExclusionZoneController& controller, const QList<QGeoCoordinate>& vertices)
+{
     const int approvedBefore = controller.approvedCount();
     auto* polygon = new QGCFencePolygon(false);
-    // Fractional int32 steps exercise truncation in MISSION_ITEM_INT on both firmwares.
-    polygon->appendVertices(QList<QGeoCoordinate>{QGeoCoordinate(47.005000089, 8.005000089),
-                                                  QGeoCoordinate(47.006000089, 8.005000089),
-                                                  QGeoCoordinate(47.006000089, 8.006000089)});
+    polygon->appendVertices(vertices);
     auto* zone = new StagedExclusionZone(polygon, &controller);
     controller.stagedZones()->append(zone);
     controller.setApproved(controller.stagedZones()->count() - 1, true);
@@ -649,6 +700,218 @@ void ExclusionZoneControllerTest::_initialFenceValidation()
     QVERIFY(!fence->exclusiveBusy());
 }
 
+void ExclusionZoneControllerTest::_reconciliation_data()
+{
+    QTest::addColumn<int>("installedCommand");
+    QTest::addColumn<QList<QList<QGeoCoordinate>>>("approvedRings");
+    QTest::addColumn<QList<ExclusionWireRing>>("addedRings");
+    QTest::addColumn<QString>("outcome");
+    QTest::addColumn<bool>("checkReset");
+
+    const auto ring = decodeExclusionRing(EXCLUSION_TEST_RING);
+    QVERIFY(static_cast<int>(ring.first().latitude() * 1e7) != EXCLUSION_TEST_RING.first().x());
+    const QList<QGeoCoordinate> rotated{ring[1], ring[2], ring[3], ring[0]};
+    const QList<QGeoCoordinate> reversed{ring[0], ring[3], ring[2], ring[1]};
+    auto belowStep = ring;
+    belowStep.first().setLatitude(ring.first().latitude() + 2e-8);
+    auto rotatedBelowStep = rotated;
+    rotatedBelowStep.last() = belowStep.first();
+    auto oneStep = EXCLUSION_TEST_RING;
+    oneStep.first().rx() += 1;
+    auto newRing = EXCLUSION_TEST_RING;
+    for (QPoint& vertex : newRing) {
+        vertex += QPoint(30000, 30000);
+    }
+
+    const auto row = [](const char* name, MAV_CMD installed, const QList<QList<QGeoCoordinate>>& approved,
+                        const QList<ExclusionWireRing>& added, const char* outcome = "", bool checkReset = false) {
+        QTest::newRow(name) << int(installed) << approved << added << QString::fromLatin1(outcome) << checkReset;
+    };
+    constexpr auto EXCLUSION = MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION;
+    constexpr auto INCLUSION = MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION;
+    constexpr auto NO_TWIN = MAV_CMD_ENUM_END;
+    constexpr auto NO_UPLOAD = " Nothing was sent because 1 approved zone(s) are already on the vehicle.";
+    row("new-only", NO_TWIN, {ring}, {EXCLUSION_TEST_RING});
+    row("installed-exact", EXCLUSION, {ring}, {}, NO_UPLOAD);
+    row("installed-rotated", EXCLUSION, {rotated}, {}, NO_UPLOAD);
+    row("installed-reversed", EXCLUSION, {reversed}, {}, NO_UPLOAD);
+    row("mixed-new-and-installed", EXCLUSION, {ring, decodeExclusionRing(newRing), rotated}, {newRing},
+        " 2 approved zone(s) were already on the vehicle and were not sent again.", true);
+    row("repeated-in-batch", NO_TWIN, {ring, rotatedBelowStep}, {EXCLUSION_TEST_RING},
+        " 1 repeated zone(s) in this batch were sent once.", true);
+    row("inclusion-twin", INCLUSION, {ring}, {EXCLUSION_TEST_RING});
+    row("one-wire-step-off", EXCLUSION, {decodeExclusionRing(oneStep)}, {oneStep});
+    row("below-wire-step", EXCLUSION, {belowStep}, {}, NO_UPLOAD);
+}
+
+void ExclusionZoneControllerTest::_reconciliation()
+{
+    QFETCH(int, installedCommand);
+    QFETCH(QList<QList<QGeoCoordinate>>, approvedRings);
+    QFETCH(QList<ExclusionWireRing>, addedRings);
+    QFETCH(QString, outcome);
+    QFETCH(bool, checkReset);
+
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    auto* settings = SettingsManager::instance()->appSettings();
+    settings->savePath()->setRawValue(testDirectory.path());
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    QVERIFY(vehicle());
+    QVERIFY(mockLink());
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
+    auto* fence = vehicle()->geoFenceManager();
+    QVERIFY(fence);
+
+    PlanMasterController plan;
+    plan.setFlyView(false);
+    plan.start();
+    auto* planFence = plan.geoFenceController();
+    auto* planOnly = new QGCFencePolygon(true, planFence);
+    const QList<QGeoCoordinate> planOnlyRing{QGeoCoordinate(46.1, 9.1), QGeoCoordinate(46.2, 9.1),
+                                             QGeoCoordinate(46.2, 9.2)};
+    planOnly->appendVertices(planOnlyRing);
+    planFence->polygons()->append(planOnly);
+
+    _seedFence(false);
+    QVERIFY(!QTest::currentTestFailed());
+    const auto seededItems = mockLink()->fenceItems();
+    QCOMPARE(seededItems.count(), 11);
+    auto installedPolygons = seededItems.mid(0, 8);
+    const auto otherItems = seededItems.mid(8);
+    const bool hasTwin = installedCommand != MAV_CMD_ENUM_END;
+    if (hasTwin) {
+        appendExclusionFenceRing(installedPolygons, EXCLUSION_TEST_RING, static_cast<MAV_CMD>(installedCommand));
+    }
+    mockLink()->setFenceItems(installedPolygons + otherItems);
+    auto expectedItems = installedPolygons;
+    for (const auto& ring : addedRings) {
+        appendExclusionFenceRing(expectedItems, ring, MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION);
+    }
+    expectedItems += otherItems;
+
+    ExclusionZoneController controller;
+    controller.setTargetVehicle(vehicle());
+    for (const auto& ring : approvedRings) {
+        _stageZone(controller, ring);
+    }
+    QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
+    QSignalSpy sends(fence, &GeoFenceManager::sendComplete);
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
+    QVERIFY(finished.first().first().toBool());
+    compareExclusionFenceItems(mockLink()->fenceItems(), expectedItems);
+    QVERIFY(!QTest::currentTestFailed());
+    const bool upload = !addedRings.isEmpty();
+    QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), int(upload));
+    QCOMPARE(mockLink()->receivedMissionRequestListCount(MAV_MISSION_TYPE_FENCE), upload ? 2 : 1);
+    QCOMPARE(sends.count(), int(upload));
+    const QDir approvals(settings->missionSavePath() + QStringLiteral("/ExclusionZoneApprovals"));
+    QCOMPARE(approvals.entryList(QDir::Files).count(), int(upload));
+    QCOMPARE(controller.stagedZones()->count(), 0);
+    QCOMPARE(controller.approvedCount(), 0);
+    QVERIFY(!fence->exclusiveBusy());
+
+    const int polygonCount = 2 + int(hasTwin) + static_cast<int>(addedRings.count());
+    QCOMPARE(planFence->polygons()->count(), 1 + polygonCount);
+    QCOMPARE(planFence->polygons()->value<QGCFencePolygon*>(0), planOnly);
+    QCOMPARE(planOnly->coordinateList(), planOnlyRing);
+    QVERIFY(planOnly->inclusion());
+    qsizetype itemIndex = 0;
+    for (int i = 1; i <= polygonCount; ++i) {
+        const auto* polygon = planFence->polygons()->value<QGCFencePolygon*>(i);
+        QVERIFY(polygon);
+        const auto& first = expectedItems.at(itemIndex);
+        QCOMPARE(polygon->inclusion(), first.command == MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION);
+        const auto vertices = polygon->coordinateList();
+        QCOMPARE(vertices.count(), qsizetype(first.param1));
+        for (const auto& vertex : vertices) {
+            const auto& item = expectedItems.at(itemIndex++);
+            QCOMPARE_EQ(vertex.latitude(), item.x * 1e-7);
+            QCOMPARE_EQ(vertex.longitude(), item.y * 1e-7);
+        }
+    }
+    QCOMPARE(planFence->circles()->count(), 2);
+    for (int i = 0; i < planFence->circles()->count(); ++i) {
+        auto* circle = planFence->circles()->value<QGCFenceCircle*>(i);
+        QVERIFY(circle);
+        const auto& item = expectedItems.at(itemIndex++);
+        QCOMPARE(circle->inclusion(), item.command == MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION);
+        const auto center = circle->center();
+        QCOMPARE_EQ(center.latitude(), item.x * 1e-7);
+        QCOMPARE_EQ(center.longitude(), item.y * 1e-7);
+        QCOMPARE(circle->radius()->rawValue().toDouble(), double(item.param1));
+    }
+    const auto& returnPoint = expectedItems.at(itemIndex);
+    QCOMPARE(planFence->breachReturnPoint(), QGeoCoordinate(returnPoint.x * 1e-7, returnPoint.y * 1e-7, returnPoint.z));
+    QVERIFY(plan.dirtyForSave());
+    QVERIFY(plan.dirtyForUpload());
+    QCOMPARE(finished.first().at(1).toString(),
+             QStringLiteral("The vehicle fence was verified. %1 shape(s) were added to the Plan."
+                            " The updated Plan has unsaved changes.")
+                     .arg(polygonCount + 2) +
+                 outcome);
+
+    if (checkReset) {
+        const QList<QGeoCoordinate> freshRing{QGeoCoordinate(47.1, 8.1), QGeoCoordinate(47.2, 8.1),
+                                              QGeoCoordinate(47.2, 8.2)};
+        _stageZone(controller, freshRing);
+        QVERIFY(controller.pushApproved());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, TestTimeout::longMs());
+        QVERIFY(finished.last().first().toBool());
+        QCOMPARE(sends.count(), 2);
+        QCOMPARE(finished.last().at(1).toString(),
+                 QStringLiteral("The vehicle fence was verified. 1 shape(s) were added to the Plan."
+                                " The updated Plan has unsaved changes."));
+        QCOMPARE(controller.stagedZones()->count(), 0);
+    }
+}
+
+void ExclusionZoneControllerTest::_retryAfterUnverifiedPush()
+{
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    QVERIFY(vehicle());
+    QVERIFY(mockLink());
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
+    mockLink()->clearReceivedMavlinkMessageCounts();
+    mockLink()->setMissionItemFailureMode(MockLinkMissionItemHandler::FailWriteFinalAckNoResponse, MAV_MISSION_ERROR);
+    _expectFenceError(PlanManager::ProtocolError,
+                      QStringLiteral("Mission write failed, vehicle failed to send final ack."));
+
+    ExclusionZoneController controller;
+    controller.setTargetVehicle(vehicle());
+    _stageZone(controller, decodeExclusionRing(EXCLUSION_TEST_RING));
+    QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
+    verifyExpectedLogMessage();
+    verifyExpectedLogMessage();
+    QVERIFY(!finished.first().first().toBool());
+    QVERIFY(finished.first().at(1).toString().contains(QStringLiteral("installation could not be verified")));
+    QCOMPARE(controller.approvedCount(), 1);
+    QCOMPARE(controller.stagedZones()->count(), 1);
+    QList<mavlink_mission_item_int_t> expectedItems;
+    appendExclusionFenceRing(expectedItems, EXCLUSION_TEST_RING, MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION);
+    compareExclusionFenceItems(mockLink()->fenceItems(), expectedItems);
+    QVERIFY(!QTest::currentTestFailed());
+    QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), 1);
+    QCOMPARE(mockLink()->receivedMissionRequestListCount(MAV_MISSION_TYPE_FENCE), 1);
+
+    mockLink()->setMissionItemFailureMode(MockLinkMissionItemHandler::FailNone, MAV_MISSION_ERROR);
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, TestTimeout::longMs());
+    QVERIFY(finished.last().first().toBool());
+    QCOMPARE(finished.last().at(1).toString(),
+             QStringLiteral("The vehicle fence was verified."
+                            " Nothing was sent because 1 approved zone(s) are already on the vehicle."));
+    compareExclusionFenceItems(mockLink()->fenceItems(), expectedItems);
+    QVERIFY(!QTest::currentTestFailed());
+    QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), 1);
+    QCOMPARE(mockLink()->receivedMissionRequestListCount(MAV_MISSION_TYPE_FENCE), 2);
+    QCOMPARE(controller.stagedZones()->count(), 0);
+    QCOMPARE(controller.approvedCount(), 0);
+}
+
 void ExclusionZoneControllerTest::_pushVerification_data()
 {
     QTest::addColumn<int>("firmware");
@@ -730,7 +993,8 @@ void ExclusionZoneControllerTest::_pushVerification()
         if (!uploadComplete) {
             if (scenario == QStringLiteral("snapshot")) {
                 auto* zone = controller.stagedZones()->value<StagedExclusionZone*>(0);
-                zone->polygon()->adjustVertex(0, QGeoCoordinate(47.1, 8.1));
+                zone->polygon()->clear();
+                zone->polygon()->appendVertices(fence->polygons().last().coordinateList());
             }
             if (restart) {
                 mockLink()->setMissionItemFailureMode(MockLinkMissionItemHandler::FailWriteFinalAckFirstResponse,

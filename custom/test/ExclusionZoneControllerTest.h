@@ -2,6 +2,7 @@
 
 #include <QtCore/QPointer>
 #include <QtCore/QTemporaryDir>
+#include <QtPositioning/QGeoCoordinate>
 
 #include "VehicleTestManualConnect.h"
 
@@ -31,12 +32,16 @@ private slots:
     void _pushVerification();
     void _initialFenceValidation_data();
     void _initialFenceValidation();
+    void _reconciliation_data();
+    void _reconciliation();
+    void _retryAfterUnverifiedPush();
     void _stagedZoneLifetime_data();
     void _stagedZoneLifetime();
 
 private:
     void _seedFence(bool unspecifiedAltitude);
     void _stageZone(ExclusionZoneController& controller);
+    void _stageZone(ExclusionZoneController& controller, const QList<QGeoCoordinate>& vertices);
     void _connectOtherVehicle();
     void _expectFenceError(int errorCode, const QString& message);
 
