@@ -1,5 +1,7 @@
 #include "GuidedModeROITest.h"
 
+#include <cmath>
+
 #include <QtPositioning/QGeoCoordinate>
 
 #include "MockLink.h"
@@ -31,8 +33,8 @@ void GuidedModeROITest::_px4SendsAmslConvertedAltitude()
     mavlink_msg_command_int_decode(&message, &command);
     QCOMPARE(command.command, static_cast<uint16_t>(MAV_CMD_DO_SET_ROI_LOCATION));
     QCOMPARE(command.frame, static_cast<uint8_t>(MAV_FRAME_GLOBAL));
-    QCOMPARE(command.x, static_cast<int32_t>(kRoiCoord.latitude() * 1e7));
-    QCOMPARE(command.y, static_cast<int32_t>(kRoiCoord.longitude() * 1e7));
+    QCOMPARE(command.x, static_cast<int32_t>(std::round(kRoiCoord.latitude() * 1e7)));
+    QCOMPARE(command.y, static_cast<int32_t>(std::round(kRoiCoord.longitude() * 1e7)));
     // PX4 treats the ROI altitude as AMSL, so the above-home value must be converted
     QCOMPARE(command.z, static_cast<float>(vehicle()->homePosition().altitude() + kRelativeAltitudeMeters));
 }
@@ -52,8 +54,8 @@ void GuidedModeROIAPMTest::_apmSendsRelativeAltitude()
     QCOMPARE(command.command, static_cast<uint16_t>(MAV_CMD_DO_SET_ROI_LOCATION));
     // ArduPilot honors the frame in the command, so the above-home value is sent unconverted
     QCOMPARE(command.frame, static_cast<uint8_t>(MAV_FRAME_GLOBAL_RELATIVE_ALT));
-    QCOMPARE(command.x, static_cast<int32_t>(kRoiCoord.latitude() * 1e7));
-    QCOMPARE(command.y, static_cast<int32_t>(kRoiCoord.longitude() * 1e7));
+    QCOMPARE(command.x, static_cast<int32_t>(std::round(kRoiCoord.latitude() * 1e7)));
+    QCOMPARE(command.y, static_cast<int32_t>(std::round(kRoiCoord.longitude() * 1e7)));
     QCOMPARE(command.z, static_cast<float>(kRelativeAltitudeMeters));
 }
 

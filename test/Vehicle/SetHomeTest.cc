@@ -1,5 +1,7 @@
 #include "SetHomeTest.h"
 
+#include <cmath>
+
 #include <QtCore/QDateTime>
 #include <QtCore/QScopeGuard>
 #include <QtPositioning/QGeoCoordinate>
@@ -25,8 +27,8 @@ void SetHomeTest::_verifySetHomeCommandInt(const QGeoCoordinate& coord, double a
     QCOMPARE(command.command, static_cast<uint16_t>(MAV_CMD_DO_SET_HOME));
     QCOMPARE(command.frame, static_cast<uint8_t>(MAV_FRAME_GLOBAL));
     QCOMPARE(command.param1, 0.0f);  // use the location in the command, not the current position
-    QCOMPARE(command.x, static_cast<int32_t>(coord.latitude() * 1e7));
-    QCOMPARE(command.y, static_cast<int32_t>(coord.longitude() * 1e7));
+    QCOMPARE(command.x, static_cast<int32_t>(std::round(coord.latitude() * 1e7)));
+    QCOMPARE(command.y, static_cast<int32_t>(std::round(coord.longitude() * 1e7)));
     QCOMPARE(command.z, static_cast<float>(amslAltitude));
 }
 
