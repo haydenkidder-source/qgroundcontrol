@@ -93,6 +93,9 @@ PlanMasterController::~PlanMasterController()
 
 bool PlanMasterController::sameWirePosition(const QGeoCoordinate& first, const QGeoCoordinate& second)
 {
+    if (!first.isValid() || !second.isValid()) {
+        return false;
+    }
     return PlanManager::degreesToWire(first.latitude()) == PlanManager::degreesToWire(second.latitude()) &&
            PlanManager::degreesToWire(first.longitude()) == PlanManager::degreesToWire(second.longitude());
 }

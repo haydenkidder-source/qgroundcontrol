@@ -21,9 +21,9 @@ public:
     PlanManager(Vehicle* vehicle, MAV_MISSION_TYPE planType);
     ~PlanManager();
 
-    /// Converts degrees to the MAVLink 1e7 integer sent on the wire. Rounds because the decoder's `* 1e-7` returns
-    /// `n` as `n * 1e-7`, which truncation can take back to `n - 1`. Non-finite input gives 0; out-of-range input
-    /// is clamped to the int32 range.
+    /// Rounds the scaled double (`degrees * 1e7`) to the nearest integer, with half steps away from zero.
+    /// Truncating after decoding (`n * 1e-7`) can move the wire integer one step toward zero.
+    /// Non-finite input gives 0, and the result is clamped to the int32 range.
     static int32_t degreesToWire(double degrees);
 
     bool inProgress(void) const;
