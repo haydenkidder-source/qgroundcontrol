@@ -30,6 +30,8 @@ private slots:
     void _failedVerificationPreservesPlan();
     void _pushVerification_data();
     void _pushVerification();
+    void _pushWireVerification_data();
+    void _pushWireVerification();
     void _initialFenceValidation_data();
     void _initialFenceValidation();
     void _reconciliation_data();
