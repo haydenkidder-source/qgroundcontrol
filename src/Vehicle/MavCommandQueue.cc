@@ -1,5 +1,7 @@
 #include "MavCommandQueue.h"
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include <QtCore/QPointer>
@@ -148,15 +150,34 @@ void lambdaFallbackResultHandler(void* resultHandlerData, int /*compId*/, const 
     delete data;
 }
 
-/// Converts param5/param6 to COMMAND_INT x/y. NaN ("no change" in COMMAND_LONG) must be sent as
-/// INT32_MAX, which is what MAVLink uses for an unset integer param. Converting NaN to an integer is
-/// undefined behavior, and yields 0 (latitude/longitude 0,0) on ARM.
 int32_t commandIntXY(double param, MAV_FRAME frame)
 {
-    if (qIsNaN(param)) {
-        return INT32_MAX;
+    if (!std::isfinite(param)) {
+        return INT32_MAX;  // MAVLink's unset integer parameter
     }
-    return static_cast<int32_t>(frame == MAV_FRAME_MISSION ? param : param * 1e7);
+
+    double scale = 1e7;
+    switch (frame) {
+        case MAV_FRAME_MISSION:
+            scale = 1.0;
+            break;
+        case MAV_FRAME_LOCAL_NED:
+        case MAV_FRAME_LOCAL_ENU:
+        case MAV_FRAME_LOCAL_OFFSET_NED:
+        case MAV_FRAME_BODY_NED:
+        case MAV_FRAME_BODY_OFFSET_NED:
+        case MAV_FRAME_BODY_FRD:
+        case MAV_FRAME_LOCAL_FRD:
+        case MAV_FRAME_LOCAL_FLU:
+            scale = 1e4;
+            break;
+        default:
+            break;
+    }
+
+    const double rounded = std::round(param * scale);
+    const double clamped = std::clamp(rounded, static_cast<double>(INT32_MIN), static_cast<double>(INT32_MAX));
+    return static_cast<int32_t>(clamped);
 }
 
 } // namespace
