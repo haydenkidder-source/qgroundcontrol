@@ -8,6 +8,7 @@
 #include <QtCore/QSettings>
 #include <QtCore/qscopeguard.h>
 #include <QtQml/QQmlApplicationEngine>
+#include <QtQml/QQmlIncubationController>
 #include <QtQuick/QQuickItem>
 #include <QtQuick/QQuickWindow>
 #include <QtTest/QSignalSpy>
@@ -630,7 +631,15 @@ void VehicleLinksPageUITest::_customLinkEditor()
     QPointer<LinkConfiguration> second = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
     QVERIFY(second);
     QSignalSpy secondDestroyed(second, &QObject::destroyed);
-    QVERIFY(QMetaObject::invokeMethod(type, "activated", Q_ARG(int, firstType)));
+    {
+        // The replacement editor must be ready even when the render loop cannot advance incubation.
+        QQmlIncubationController pausedIncubation;
+        auto* const previousController = _engine->incubationController();
+        _engine->setIncubationController(&pausedIncubation);
+        const auto restoreController = qScopeGuard([&] { _engine->setIncubationController(previousController); });
+        QVERIFY(QMetaObject::invokeMethod(type, "activated", Q_ARG(int, firstType)));
+        QVERIFY(initialLoader->property("item").value<QObject*>());
+    }
     QTRY_VERIFY_WITH_TIMEOUT(second.isNull(), TestTimeout::shortMs());
     QCOMPARE(secondDestroyed.count(), 1);
     QPointer<LinkConfiguration> current = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));

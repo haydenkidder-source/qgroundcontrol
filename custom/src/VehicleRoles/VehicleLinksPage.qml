@@ -705,7 +705,8 @@ AnalyzePage {
                     objectName:     "customLinkSettingsLoader"
                     source:         editingConfig && editingConfig.settingsURL ?
                                         "qrc:/qml/QGroundControl/AppSettings/" + editingConfig.settingsURL : ""
-                    asynchronous:   true
+                    // Let deactivation clear a completed item's bindings before editingConfig changes.
+                    asynchronous:   false
 
                     property var subEditConfig:         editingConfig
                     property int _firstColumnWidth:     ScreenTools.defaultFontPixelWidth * 12
