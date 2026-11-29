@@ -608,6 +608,8 @@ public:
 
     static void showCommandAckError(const mavlink_command_ack_t& ack);
 
+    void setMessageInterval(int compId, int messageId, float intervalUs, MessageIntervalPriority priority);
+
     /// Sends the specified MAV_CMD to the vehicle. If no Ack is received command will be retried. If a sendMavCommand is already in progress
     /// the command will be queued and sent when the previous command completes.
     ///     @param compId Component to send to.
@@ -937,7 +939,6 @@ private:
     void _writeCsvLine                  ();
     void _flightTimerStart              ();
     void _flightTimerStop               ();
-    void _setMessageInterval            (int messageId, int rate);
     bool setFlightModeCustom            (const QString& flightMode, uint8_t* base_mode, uint32_t* custom_mode);
     QString _formatMavCommand           (MAV_CMD command, float param1);
 

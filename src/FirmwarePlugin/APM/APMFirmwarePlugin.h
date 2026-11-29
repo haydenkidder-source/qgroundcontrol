@@ -1,6 +1,9 @@
 #pragma once
 
-#include <QtCore/QElapsedTimer>
+#include <array>
+#include <chrono>
+#include <cstddef>
+
 #include <QtCore/QMutex>
 #include <QtNetwork/QAbstractSocket>
 
@@ -167,10 +170,25 @@ public:
         }
     }
 
-    QElapsedTimer lastBatteryStatusTime;
-    QElapsedTimer lastHomePositionTime;
-    QElapsedTimer lastReinitAttemptTime;
-    int consecutiveReinitAttempts = 0;
+    struct StreamRateRecovery
+    {
+        using Clock = std::chrono::steady_clock;
+        static constexpr std::array RETRY_DELAYS{
+            std::chrono::seconds(10),
+            std::chrono::seconds(20),
+            std::chrono::seconds(40),
+            std::chrono::seconds(60),
+        };
+
+        void reset(Clock::time_point now);
+        bool retryIfStale(Clock::time_point now, bool communicationLost);
+
+        Clock::time_point nextRetry;
+        std::size_t consecutiveAttempts = 0;
+    };
+
+    StreamRateRecovery batteryStream;
+    StreamRateRecovery homeStream;
 
     bool MAV_CMD_DO_REPOSITION_supported = false;
     bool MAV_CMD_DO_REPOSITION_unsupported = false;

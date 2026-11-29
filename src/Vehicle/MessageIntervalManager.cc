@@ -21,12 +21,6 @@ struct RequestIntervalData {
     uint16_t                         msgId;
 };
 
-struct SetRateData {
-    QPointer<MessageIntervalManager> manager;
-    uint8_t                          compId;
-    uint16_t                         msgId;
-};
-
 } // namespace
 
 MessageIntervalManager::MessageIntervalManager(Vehicle* vehicle, MavCommandQueue* commandQueue, RequestMessageCoordinator* reqMsgCoord)
@@ -92,35 +86,15 @@ int32_t MessageIntervalManager::getMessageRate(uint8_t compId, uint16_t msgId)
     return rate;
 }
 
-void MessageIntervalManager::_setMessageRateCommandResultHandler(void* resultHandlerData, int /*compId*/, const mavlink_command_ack_t& ack, MavCmdResultFailureCode_t failureCode)
-{
-    std::unique_ptr<SetRateData> ctx(static_cast<SetRateData*>(resultHandlerData));
-    if (!ctx || !ctx->manager) {
-        return;
-    }
-
-    if ((ack.result == MAV_RESULT_ACCEPTED) && (failureCode == MavCmdResultCommandResultOnly)) {
-        ctx->manager->_requestMessageInterval(ctx->compId, ctx->msgId);
-    }
-}
-
 void MessageIntervalManager::setMessageRate(uint8_t compId, uint16_t msgId, int32_t rate)
 {
-    auto* ctx = new SetRateData{this, compId, msgId};
-    const MavCmdAckHandlerInfo_t handlerInfo = {
-        /* .resultHandler        = */ &MessageIntervalManager::_setMessageRateCommandResultHandler,
-        /* .resultHandlerData    = */ ctx,
-        /* .progressHandler      = */ nullptr,
-        /* .progressHandlerData  = */ nullptr,
-    };
-
     const float interval = (rate > 0) ? 1000000.0 / rate : rate;
-
-    _commandQueue->sendCommandWithHandler(
-        &handlerInfo,
-        compId,
-        MAV_CMD_SET_MESSAGE_INTERVAL,
-        static_cast<float>(msgId),
-        interval);
+    _commandQueue->setMessageInterval(
+        compId, msgId, interval, false,
+        [manager = QPointer(this), compId, msgId](const mavlink_command_ack_t& ack,
+                                                  MavCmdResultFailureCode_t failureCode, bool) {
+            if (manager && ack.result == MAV_RESULT_ACCEPTED && failureCode == MavCmdResultCommandResultOnly) {
+                manager->_requestMessageInterval(compId, msgId);
+            }
+        });
 }
-

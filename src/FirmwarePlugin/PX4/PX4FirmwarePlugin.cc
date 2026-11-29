@@ -354,6 +354,8 @@ void px4TakeoffResultHandler(void* resultHandlerData, int /*compId*/, const mavl
             QGC::showAppMessage(PX4FirmwarePlugin::tr(
                 "Takeoff not sent: a previous takeoff command is still waiting for a vehicle response."));
             break;
+        default:
+            break;
     }
 }
 
@@ -494,6 +496,8 @@ static void _pauseVehicleThenChangeAltResultHandler(void* resultHandlerData, int
             break;
         case Vehicle::MavCmdResultFailureDuplicateCommand:
             qCDebug(PX4FirmwarePluginLog) << "Internal Error: MAV_CMD_DO_REPOSITION could not be sent due to duplicate command";
+            break;
+        default:
             break;
         }
     }
