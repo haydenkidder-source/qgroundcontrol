@@ -937,7 +937,9 @@ void VehicleLinksPageUITest::_sharedLinkDisconnectAsksFirst()
             QVERIFY(acceptDialog());
             QTRY_VERIFY_WITH_TIMEOUT(!dialogVisible(QString()), TestTimeout::shortMs());
             mavlink_message_t heartbeat{};
-            heartbeat.msgid = MAVLINK_MSG_ID_HEARTBEAT;
+            (void) mavlink_msg_heartbeat_pack(secondVehicle->id(), secondVehicle->defaultComponentId(), &heartbeat,
+                                              secondVehicle->vehicleType(), secondVehicle->firmwareType(), 0, 0,
+                                              MAV_STATE_STANDBY);
             secondVehicle->vehicleLinkManager()->mavlinkMessageReceived(link, heartbeat);
             QVERIFY(secondVehicle->vehicleLinkManager()->linkNames().contains(listed->name()));
             const QString action = QStringLiteral("vehicleLinkAction_211_0");

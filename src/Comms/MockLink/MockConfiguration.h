@@ -222,6 +222,11 @@ public:
     bool stayMavlinkV1() const { return _stayMavlinkV1; }
     void setStayMavlinkV1(bool stayV1) { _stayMavlinkV1 = stayV1; }
 
+    /// Starts the link with simulated vehicle traffic muted. Test-only and not persisted.
+    bool startWithCommLost() const { return _startWithCommLost; }
+
+    void setStartWithCommLost(bool startWithCommLost) { _startWithCommLost = startWithCommLost; }
+
     // Test-only: when true, the vehicle advertises MAV_PROTOCOL_CAPABILITY_FTP
     // in AUTOPILOT_VERSION. Not persisted.
     bool ftpCapability() const { return _ftpCapability; }
@@ -283,6 +288,7 @@ private:
     bool _startArmed = false;
     bool _preloadMission = false;
     quint32 _systemId = 0;  ///< Test override; zero allocates the next mock vehicle ID.
+    bool _startWithCommLost = false;
     bool _stayMavlinkV1 = false;
     bool _ftpCapability = false;
     bool _sendRadioStatus = true;
