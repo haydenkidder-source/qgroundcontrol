@@ -37,6 +37,10 @@ private slots:
     void _reconciliation_data();
     void _reconciliation();
     void _retryAfterUnverifiedPush();
+    void _approvalCreationFailure();
+    void _uploadRejectedAuditOutcome();
+    void _destroyedDuringUploadAuditOutcome();
+    void _existingOutcomePreserved();
     void _stagedZoneLifetime_data();
     void _stagedZoneLifetime();
 
