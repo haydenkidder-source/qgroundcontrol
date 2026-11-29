@@ -43,8 +43,8 @@ Keep a second link connected: when UDP communication is lost, QGC fails over as 
 it detects the loss. After failover, UDP must stay steady for the configured hold before
 QGC returns (60 seconds by default). Change "Wait before returning (seconds)" at the top
 of the page to a value from 5 to 300. Repeated losses within a minute of returning double
-the wait, up to 5 minutes. Parameter loading and writes, mission, fence and rally transfers,
-and pending MAVLink signing changes also delay the return.
+the wait, up to 5 minutes. Parameter loading, full refreshes and writes also delay the return,
+as do mission, fence and rally transfers and pending MAVLink signing changes.
 A vehicle connected while already armed no longer blocks return just because its parameter download was skipped.
 The configured preferred link always wins once it has been steady for the wait, so the
 system is predictable. Picking another link under "Primary Link" in
@@ -60,9 +60,10 @@ what automatic return is waiting for. It uses your actual link names:
   automatically until you tick a link.
 - "UDP is not connected to this vehicle right now." The preferred link is configured but
   has not attached to this vehicle.
-- "Using UDP, the preferred link." The return is complete, or this link was already in use.
+- "Using UDP, the preferred link." UDP is in use and communicating.
 - "UDP has no communication. Staying on RFD." The preferred link is attached but silent;
-  normal failover still handles the loss. With no primary, it says "UDP has no communication."
+  normal failover still handles the loss. If UDP is still primary or there is no primary,
+  it says "UDP has no communication."
 - "Returning to UDP in 60 s if it stays steady." The countdown shows the actual
   wait left, rounded up to a whole second. At startup it counts down the 6-second first
   selection; after failover or leaving a healthy preferred link it uses your configured wait
@@ -76,7 +77,7 @@ what automatic return is waiting for. It uses your actual link names:
 
 If the return does not happen, first check that a link is ticked Preferred on this vehicle.
 Read the line for a countdown, "paused", or a disconnected link.
-If it is paused, check whether parameters are still loading or being written, a mission,
+If it is paused, check whether parameters are loading, refreshing or being written, a mission,
 fence or rally transfer is running, or a signing change is pending. Let that finish.
 If it is not connected, check that the radio is
 connected to this vehicle rather than another one.

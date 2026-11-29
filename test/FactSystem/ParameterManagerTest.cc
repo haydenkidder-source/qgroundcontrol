@@ -6,11 +6,13 @@
 #include <memory>
 
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QFile>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QScopeGuard>
 #include <QtTest/QSignalSpy>
 
 #include "BulkRefreshJob.h"
+#include "FTPManager.h"
 #include "LogManager.h"
 #include "MockLinkFTP.h"
 #include "MultiVehicleManager.h"
@@ -152,15 +154,23 @@ void ParameterManagerTest::_requestListNoResponse()
     QCOMPARE(arguments.at(0).toBool(), true);
     Vehicle* vehicle = vehicleMgr->activeVehicle();
     QVERIFY(vehicle);
+    auto* parameters = vehicle->parameterManager();
     QSignalSpy spyParamsReady(vehicleMgr, &MultiVehicleManager::parameterReadyVehicleAvailableChanged);
-    QSignalSpy spyProgress(vehicle->parameterManager(), &ParameterManager::loadProgressChanged);
-    QSignalSpy spyRequestFailed(vehicle->parameterManager(), &ParameterManager::initialParametersRequestFailed);
+    QSignalSpy spyProgress(parameters, &ParameterManager::loadProgressChanged);
+    QSignalSpy spyRequestFailed(parameters, &ParameterManager::initialParametersRequestFailed);
     expectAppMessage(QRegularExpression("did not respond to request for parameters"));
     expectLogMessage("FactSystem.ParameterManager", QtWarningMsg,
                      QRegularExpression("did not respond to request for parameters"));
+    // Two retries put the unanswered list request beyond the refresh grace window.
+    QTRY_VERIFY_WITH_TIMEOUT(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_PARAM_REQUEST_LIST) >= 3,
+                             TestTimeout::mediumMs());
+    QCOMPARE(parameters->loadProgress(), 0.0);
+    QVERIFY(parameters->parameterTransferActive());
     // ParameterManager exhausts initial request retries in bounded test intervals and gives up
     // without any progress bar updates or a parameter ready signal.
-    QVERIFY_SIGNAL_WAIT(spyRequestFailed, ParameterManager::kTestMaxInitialRequestTimeMs + TestTimeout::mediumMs());
+    QVERIFY_SIGNAL_COUNT_WAIT(spyRequestFailed, 1,
+                              ParameterManager::kTestMaxInitialRequestTimeMs + TestTimeout::mediumMs());
+    QVERIFY(!parameters->parameterTransferActive());
     QCOMPARE(spyProgress.count(), 0);
     QCOMPARE(spyParamsReady.count(), 0);
     verifyExpectedLogMessage();
@@ -274,11 +284,21 @@ void ParameterManagerTest::_requestListNonDefaultComponentDoesNotGateReady()
     QSignalSpy spyParamsReady(vehicleMgr, &MultiVehicleManager::parameterReadyVehicleAvailableChanged);
     QVERIFY_SIGNAL_WAIT(spyParamsReady, TestTimeout::longMs());
     QCOMPARE(_readCountForComponent(_mockLink->paramRequestReadIndexLog(), 125), 0);
-    QVERIFY(vehicle->parameterManager()->parameterNames(125).count() < 14);
+    auto* parameters = vehicle->parameterManager();
+    QVERIFY(parameters->parameterNames(125).count() < 14);
     // The bar is initial-load UI; the background load of the second component must not bring it back
-    QSignalSpy spyProgress(vehicle->parameterManager(), &ParameterManager::loadProgressChanged);
-    QTRY_COMPARE_WITH_TIMEOUT(vehicle->parameterManager()->parameterNames(125).count(), 14, TestTimeout::longMs());
-    QCOMPARE(vehicle->parameterManager()->missingParameters(), false);
+    QSignalSpy spyProgress(parameters, &ParameterManager::loadProgressChanged);
+    bool activeDuringBackgroundRead = false;
+    QObject observer;
+    connect(parameters, &ParameterManager::factAdded, &observer, [&](int componentId, Fact*) {
+        // The lossy component drops the first index reads, so the first recovered Fact arrives after the grace window.
+        if (componentId == 125 && parameters->parameterNames(125).count() == 3) {
+            activeDuringBackgroundRead = parameters->parameterTransferActive();
+        }
+    });
+    QTRY_COMPARE_WITH_TIMEOUT(parameters->parameterNames(125).count(), 14, TestTimeout::longMs());
+    QVERIFY(activeDuringBackgroundRead);
+    QCOMPARE(parameters->missingParameters(), false);
     QCOMPARE(spyProgress.count(), 0);
 }
 
@@ -341,12 +361,89 @@ void ParameterManagerTest::_refreshAllViaStreamClearsProgressAfterGiveUp()
     ParameterManager* const paramManager = vehicle->parameterManager();
     QVERIFY(paramManager);
     QCOMPARE(paramManager->loadProgress(), 0.0);
+    QTRY_VERIFY_WITH_TIMEOUT(!paramManager->parameterTransferActive(), TestTimeout::mediumMs());
 
     QSignalSpy spyProgress(paramManager, &ParameterManager::loadProgressChanged);
     paramManager->refreshAllParameters();
+    QVERIFY(paramManager->parameterTransferActive());
+    QCOMPARE(paramManager->loadProgress(), 0.0);
     QTRY_VERIFY_WITH_TIMEOUT(spyProgress.count() > 0 && spyProgress.first().at(0).toFloat() > 0.0f, TestTimeout::mediumMs());
     QTRY_COMPARE_WITH_TIMEOUT(paramManager->loadProgress(), 0.0, TestTimeout::longMs());
     QCOMPARE(spyProgress.last().at(0).toFloat(), 0.0f);
+    QTRY_VERIFY_WITH_TIMEOUT(!paramManager->parameterTransferActive(), TestTimeout::mediumMs());
+}
+
+void ParameterManagerTest::_fullRefreshTransferLifecycle()
+{
+    _connectMockLink(MAV_AUTOPILOT_ARDUPILOTMEGA);
+    QVERIFY(_vehicle);
+    auto* parameters = _vehicle->parameterManager();
+    auto* ftp = _vehicle->ftpManager();
+    auto* mockFtp = _mockLink->mockLinkFTP();
+    QVERIFY(parameters->parametersReady());
+    QTRY_VERIFY_WITH_TIMEOUT(!parameters->parameterTransferActive(), TestTimeout::mediumMs());
+
+    QSignalSpy download(ftp, &FTPManager::downloadComplete);
+    // Hold back burst data until the grace window has elapsed, keeping progress at zero.
+    mockFtp->setErrorMode(MockLinkFTP::errModeNoSecondResponse);
+    QElapsedTimer refresh;
+    parameters->refreshAllParameters();
+    refresh.start();
+    QVERIFY(parameters->parameterTransferActive());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        refresh.hasExpired(ParameterManager::kTestRefreshReplyGraceMs) && ftp->lastDownloadStats().burstRequests > 0,
+        TestTimeout::mediumMs());
+    QVERIFY(download.isEmpty());
+    QCOMPARE(parameters->loadProgress(), 0.0);
+    QVERIFY(parameters->parameterTransferActive());
+
+    mockFtp->setErrorMode(MockLinkFTP::errModeNone);
+    QTRY_COMPARE_WITH_TIMEOUT(download.count(), 1, TestTimeout::longMs());
+    QVERIFY(download.first().at(1).toString().isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(!parameters->parameterTransferActive(), TestTimeout::mediumMs());
+}
+
+void ParameterManagerTest::_pendingWriteTransferLifecycle()
+{
+    _connectMockLinkNoInitialConnectSequence();
+    QVERIFY(_vehicle);
+    auto* parameters = _vehicle->parameterManager();
+    QVERIFY(!parameters->parameterTransferActive());
+
+    parameters->setPendingWritesForTest(true);
+    const bool activeWhilePending = parameters->parameterTransferActive();
+    parameters->setPendingWritesForTest(false);
+    QVERIFY(activeWhilePending);
+    QVERIFY(!parameters->parameterTransferActive());
+}
+
+void ParameterManagerTest::_initialCacheLoadTransferLifecycle()
+{
+    _connectMockLinkNoInitialConnectSequence();
+    QVERIFY(_vehicle);
+    auto* parameters = _vehicle->parameterManager();
+    _mockLink->mockLinkFTP()->setParamPckEnabled(false);
+    parameters->refreshAllParameters();
+    QTRY_VERIFY_WITH_TIMEOUT(parameters->parametersReady(), TestTimeout::longMs());
+    const QString source = ParameterManager::parameterCacheFile(_vehicle->id(), _vehicle->defaultComponentId());
+    const auto removeSource = qScopeGuard([&source] { QFile::remove(source); });
+    _disconnectMockLink();
+
+    _connectMockLinkNoInitialConnectSequence();
+    QVERIFY(_vehicle);
+    parameters = _vehicle->parameterManager();
+    const QString cache = ParameterManager::parameterCacheFile(_vehicle->id(), _vehicle->defaultComponentId());
+    QVERIFY(QFile::copy(source, cache));
+    const auto removeCache = qScopeGuard([&cache] { QFile::remove(cache); });
+    QVERIFY(!parameters->parameterTransferActive());
+
+    // A cache-only request starts the hash timer without starting the refresh grace window.
+    parameters->tryHashCheckCacheLoad();
+    QVERIFY(parameters->parameterTransferActive());
+    QTRY_VERIFY_WITH_TIMEOUT(parameters->parametersReady() && parameters->loadProgress() > 0, TestTimeout::mediumMs());
+    // After the cache load completes, the progress animation is the only active term.
+    QVERIFY(parameters->parameterTransferActive());
+    QTRY_VERIFY_WITH_TIMEOUT(!parameters->parameterTransferActive(), TestTimeout::mediumMs());
 }
 
 // Both components are missing param index 1 after the initial stream. The autopilot's index 1 is dead, the second

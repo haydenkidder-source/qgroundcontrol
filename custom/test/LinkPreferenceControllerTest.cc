@@ -8,6 +8,7 @@
 #include <QtTest/QSignalSpy>
 
 #include "AppSettings.h"
+#include "FTPManager.h"
 #include "GeoFenceManager.h"
 #include "LinkManager.h"
 #include "LinkPreferenceController.h"
@@ -55,7 +56,10 @@ void LinkPreferenceControllerTest::cleanup()
     disconnectAllLinks();
     _backup.reset();
     _preferred.reset();
-    _configs.clear();
+    for (const auto& config : _registeredConfigs) {
+        linkManager()->removeConfiguration(config.get());
+    }
+    _registeredConfigs.clear();
     auto* settings = SettingsManager::instance()->appSettings();
     settings->savePath()->setRawValue(_savePath);
     settings->audioMuted()->setRawValue(_audioMuted);
@@ -68,10 +72,10 @@ void LinkPreferenceControllerTest::cleanup()
     CommsTest::cleanup();
 }
 
-SharedLinkInterfacePtr LinkPreferenceControllerTest::_startLink(const QString& name, quint32 sysid, bool startArmed)
+SharedLinkInterfacePtr LinkPreferenceControllerTest::_startLink(const QString& name, quint32 sysid, bool startArmed,
+                                                                bool registerConfiguration)
 {
     auto* mockConfig = new MockConfiguration(name);
-    SharedLinkConfigurationPtr config(mockConfig);
     mockConfig->setDynamic(true);
     mockConfig->setIncrementVehicleId(false);
     mockConfig->setSystemId(sysid);
@@ -80,7 +84,11 @@ SharedLinkInterfacePtr LinkPreferenceControllerTest::_startLink(const QString& n
         mockConfig->setFirmwareType(MAV_AUTOPILOT_ARDUPILOTMEGA);
         mockConfig->setStartArmed(true);
     }
-    _configs.append(config);
+    SharedLinkConfigurationPtr config =
+        registerConfiguration ? linkManager()->addConfiguration(mockConfig) : SharedLinkConfigurationPtr(mockConfig);
+    if (registerConfiguration) {
+        _registeredConfigs.append(config);
+    }
     if (!linkManager()->createConnectedLink(config)) {
         return {};
     }
@@ -92,7 +100,7 @@ bool LinkPreferenceControllerTest::_waitUntilIdle(Vehicle* vehicle)
     auto* parameters = vehicle->parameterManager();
     return waitForCondition(
         [vehicle, parameters]() {
-            return parameters->parametersReady() && !parameters->pendingWrites() && parameters->loadProgress() <= 0 &&
+            return parameters->parametersReady() && !parameters->parameterTransferActive() &&
                    !vehicle->missionManager()->inProgress() && !vehicle->geoFenceManager()->inProgress() &&
                    !vehicle->rallyPointManager()->inProgress();
         },
@@ -121,7 +129,8 @@ bool LinkPreferenceControllerTest::_waitForPreferredReady(Vehicle* vehicle)
     return ready;
 }
 
-Vehicle* LinkPreferenceControllerTest::_startPair(quint32 sysid, bool productionClock)
+Vehicle* LinkPreferenceControllerTest::_startPair(quint32 sysid, bool productionClock,
+                                                  bool registerPreferredConfiguration)
 {
     if (!productionClock) {
         _preference->setTimingForTesting({.initialSettleMs = 3, .baseHoldMs = 15}, 0);
@@ -135,7 +144,7 @@ Vehicle* LinkPreferenceControllerTest::_startPair(quint32 sysid, bool production
                                       TestTimeout::longMs(), QStringLiteral("initial connect"))) {
         return nullptr;
     }
-    _preferred = _startLink(QStringLiteral("UDP"), sysid);
+    _preferred = _startLink(QStringLiteral("UDP"), sysid, false, registerPreferredConfiguration);
     if (!_preferred || !waitForCondition([vehicle]() { return vehicle->vehicleLinkManager()->linkNames().size() == 2; },
                                          TestTimeout::longMs(), QStringLiteral("both links attached"))) {
         return nullptr;
@@ -321,6 +330,105 @@ void LinkPreferenceControllerTest::_returnStatusText()
     const LinkPreferencePolicy::Status status{
         .gate = LinkPreferencePolicy::Gate(gate), .remainingMs = remainingMs, .extendedHold = extendedHold};
     QCOMPARE(_preference->_statusText(state, status), expectedText);
+}
+
+void LinkPreferenceControllerTest::_silentPreferredPrimaryStatus()
+{
+    _preferred = _startLink(QStringLiteral("UDP"), 1);
+    QVERIFY(_preferred);
+    Vehicle* const vehicle = waitForVehicleConnect(TestTimeout::longMs());
+    QVERIFY(vehicle);
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle->isInitialConnectComplete(), TestTimeout::longMs());
+    auto* preferred = qobject_cast<MockLink*>(_preferred.get());
+    QVERIFY(preferred);
+    const quint32 sysid = vehicle->id();
+    _roles->addEntry(sysid, QStringLiteral("Rover"), {}, 0);
+    _roles->addLink(0, QStringLiteral("UDP"), QStringLiteral("UDP"));
+    _roles->setLinkPreferred(0, 0, true);
+    QCOMPARE(_roles->linkReturnStatus(sysid), QStringLiteral("Using UDP, the preferred link."));
+
+    preferred->setCommLost(true);
+    auto* links = vehicle->vehicleLinkManager();
+    QTRY_VERIFY_WITH_TIMEOUT(links->communicationLost(), TestTimeout::longMs());
+    QCOMPARE(links->primaryLinkName(), QStringLiteral("UDP"));
+    QCOMPARE(_roles->linkReturnStatus(sysid), QStringLiteral("UDP has no communication."));
+
+    preferred->setCommLost(false);
+    QTRY_COMPARE_WITH_TIMEOUT(_roles->linkReturnStatus(sysid), QStringLiteral("Using UDP, the preferred link."),
+                              TestTimeout::longMs());
+}
+
+void LinkPreferenceControllerTest::_fullParameterRefreshPausesReturn()
+{
+    Vehicle* const vehicle = _startPair();
+    QVERIFY(vehicle);
+    auto* links = vehicle->vehicleLinkManager();
+    auto* parameters = vehicle->parameterManager();
+    const quint32 sysid = vehicle->id();
+    _preference->evaluateForTesting(3);
+    QCOMPARE(links->primaryLinkName(), QStringLiteral("UDP"));
+    links->setPrimaryLinkByName(QStringLiteral("RFD"));
+    QTRY_COMPARE_WITH_TIMEOUT(parameters->loadProgress(), 0.0, TestTimeout::shortMs());
+
+    QSignalSpy download(vehicle->ftpManager(), &FTPManager::downloadComplete);
+    QString resumedStatus;
+    bool returnedAfterDownload = false;
+    QObject observer;
+    connect(links, &VehicleLinkManager::primaryLinkChanged, &observer, [&] {
+        if (links->primaryLinkName() == QStringLiteral("UDP")) {
+            returnedAfterDownload = download.count() == 1 && download.first().at(1).toString().isEmpty();
+        }
+    });
+    connect(_preference, &LinkPreferenceController::linkReturnStatusChanged, &observer, [&] {
+        const QString status = _roles->linkReturnStatus(sysid);
+        if (status == QStringLiteral("Returning to UDP...")) {
+            resumedStatus = status;
+        }
+    });
+    parameters->refreshAllParameters();
+    QVERIFY(parameters->parameterTransferActive());
+    QCOMPARE(parameters->loadProgress(), 0.0);
+    _preference->evaluateForTesting(18);
+    QCOMPARE(links->primaryLinkName(), QStringLiteral("RFD"));
+    QCOMPARE(_roles->linkReturnStatus(sysid),
+             QStringLiteral("Return paused while a parameter, mission, fence, rally or signing transfer is running."));
+
+    QTRY_COMPARE_WITH_TIMEOUT(links->primaryLinkName(), QStringLiteral("UDP"), TestTimeout::longMs());
+    QVERIFY(returnedAfterDownload);
+    QVERIFY(!parameters->parameterTransferActive());
+    QCOMPARE(resumedStatus, QStringLiteral("Returning to UDP..."));
+    QCOMPARE(_roles->linkReturnStatus(sysid), QStringLiteral("Using UDP, the preferred link."));
+}
+
+void LinkPreferenceControllerTest::_renamingPreferredLinkKeepsReturnDeadline()
+{
+    Vehicle* const vehicle =
+        _startPair(4294967295U, /*productionClock=*/false, /*registerPreferredConfiguration=*/true);
+    QVERIFY(vehicle);
+    auto* links = vehicle->vehicleLinkManager();
+    const quint32 sysid = vehicle->id();
+    _preference->evaluateForTesting(3);
+    QCOMPARE(_roles->linkReturnStatus(sysid), QStringLiteral("Using UDP, the preferred link."));
+    links->setPrimaryLinkByName(QStringLiteral("RFD"));
+    _preference->evaluateForTesting(10);
+    QCOMPARE(_roles->linkReturnStatus(sysid), QStringLiteral("Returning to UDP in 1 s if it stays steady."));
+
+    const auto config = _preferred->linkConfiguration();
+    auto* edited = linkManager()->startConfigurationEditing(config.get());
+    QVERIFY(edited);
+    edited->setName(QStringLiteral("Renamed UDP"));
+    const bool accepted = linkManager()->endConfigurationEditing(config.get(), edited);
+    if (!accepted) {
+        linkManager()->cancelConfigurationEditing(edited);
+    }
+    QVERIFY(accepted);
+    QCOMPARE(_roles->preferredLinkConfigNameForSysid(sysid), QStringLiteral("Renamed UDP"));
+    QCOMPARE(_roles->linkReturnStatus(sysid), QStringLiteral("Returning to Renamed UDP in 1 s if it stays steady."));
+    _preference->evaluateForTesting(17);
+    QCOMPARE(links->primaryLinkName(), QStringLiteral("RFD"));
+    _preference->evaluateForTesting(18);
+    QCOMPARE(links->primaryLinkName(), QStringLiteral("Renamed UDP"));
+    QCOMPARE(_roles->linkReturnStatus(sysid), QStringLiteral("Using Renamed UDP, the preferred link."));
 }
 
 void LinkPreferenceControllerTest::_statusObserverCanPauseReturn()

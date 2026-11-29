@@ -21,9 +21,18 @@ bool LinkPreferencePolicy::preferredHealthy(const Input& input)
 
 bool LinkPreferencePolicy::transferActive(const TransferFlags& flags)
 {
-    // Readiness can remain false after an armed/skipped or failed initial download.
-    return flags.pendingWrites || flags.loadProgressActive || flags.missionBusy || flags.fenceBusy || flags.rallyBusy ||
+    return flags.parameterTransferActive || flags.missionBusy || flags.fenceBusy || flags.rallyBusy ||
            flags.signingPending;
+}
+
+void LinkPreferencePolicy::renameLink(const QString& oldName, const QString& newName)
+{
+    if (_preferredName == oldName) {
+        _preferredName = newName;
+    }
+    if (_lastPrimary == oldName) {
+        _lastPrimary = newName;
+    }
 }
 
 QString LinkPreferencePolicy::debugState() const
@@ -107,11 +116,11 @@ LinkPreferencePolicy::Status LinkPreferencePolicy::status(const Input& input, qi
     if (!input.linkNames.contains(input.preferredName)) {
         return {Gate::NotAttached};
     }
-    if (input.primaryName == input.preferredName) {
-        return {Gate::OnPreferred};
-    }
     if (!preferredHealthy(input)) {
         return {Gate::PreferredDown};
+    }
+    if (input.primaryName == input.preferredName) {
+        return {Gate::OnPreferred};
     }
     const qint64 hold = _failoverSeen ? _holdMs : _timing.initialSettleMs;
     const qint64 remaining = _healthySince < 0 ? hold : hold - (now - _healthySince);

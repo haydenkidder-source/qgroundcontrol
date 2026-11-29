@@ -20,6 +20,9 @@ private slots:
     void _requestListNonDefaultComponentDoesNotGateReady();
     void _refreshAllViaFtpKeepsProgressDownForBackgroundComponent();
     void _refreshAllViaStreamClearsProgressAfterGiveUp();
+    void _fullRefreshTransferLifecycle();
+    void _pendingWriteTransferLifecycle();
+    void _initialCacheLoadTransferLifecycle();
     void _requestListSharedIndexAcrossComponents();
     void _paramWriteNoAckRetry();
     void _paramWriteNoAckPermanent();

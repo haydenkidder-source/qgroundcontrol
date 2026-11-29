@@ -41,6 +41,15 @@ LinkPreferenceController::LinkPreferenceController(VehicleRoleController* roles)
     _timer.setInterval(1000);
     connect(&_timer, &QTimer::timeout, this, &LinkPreferenceController::_refresh);
     connect(roles, &VehicleRoleController::linkPreferencesChanged, this, &LinkPreferenceController::_refresh);
+    connect(roles, &VehicleRoleController::linkConfigurationRenamed, this,
+            [this](const QString& oldName, const QString& newName, bool unambiguous) {
+                if (unambiguous) {
+                    for (auto* state : _states) {
+                        state->policy.renameLink(oldName, newName);
+                    }
+                }
+                _refresh();
+            });
     connect(roles, &VehicleRoleController::failbackHoldSecondsChanged, this, &LinkPreferenceController::_refresh);
     auto* manager = MultiVehicleManager::instance();
     connect(manager, &MultiVehicleManager::vehicleAdded, this, &LinkPreferenceController::_vehicleAdded);
@@ -126,10 +135,7 @@ LinkPreferencePolicy::Input LinkPreferenceController::_input(Vehicle* vehicle,
         return {};
     }
     auto* signing = vehicle->signingController();
-    // Public progress covers visible refreshes, but is not an aggregate parameter-read busy flag.
-    const LinkPreferencePolicy::TransferFlags flags{.parametersReady = parameters->parametersReady(),
-                                                    .pendingWrites = parameters->pendingWrites(),
-                                                    .loadProgressActive = parameters->loadProgress() > 0,
+    const LinkPreferencePolicy::TransferFlags flags{.parameterTransferActive = parameters->parameterTransferActive(),
                                                     .missionBusy = mission->inProgress(),
                                                     .fenceBusy = fence->inProgress(),
                                                     .rallyBusy = rally->inProgress(),
@@ -205,7 +211,7 @@ QString LinkPreferenceController::_statusText(const LinkPreferencePolicy::Input&
         case LinkPreferencePolicy::Gate::OnPreferred:
             return tr("Using %1, the preferred link.").arg(input.preferredName);
         case LinkPreferencePolicy::Gate::PreferredDown:
-            if (input.primaryName.isEmpty()) {
+            if (input.primaryName.isEmpty() || input.primaryName == input.preferredName) {
                 return tr("%1 has no communication.").arg(input.preferredName);
             }
             return tr("%1 has no communication. Staying on %2.").arg(input.preferredName, input.primaryName);
@@ -273,8 +279,8 @@ void LinkPreferenceController::_updateStatuses()
                     << "sysid:" << state->vehicle->id() << "gate:" << _gateName(status.gate)
                     << "preferred:" << input.preferredName << "primary:" << input.primaryName
                     << "linkNames:" << input.linkNames << "linkStatuses:" << input.linkStatuses
-                    << "initialConnectDone:" << input.initialConnectDone << "parametersReady:" << flags.parametersReady
-                    << "pendingWrites:" << flags.pendingWrites << "loadProgressActive:" << flags.loadProgressActive
+                    << "initialConnectDone:" << input.initialConnectDone
+                    << "parameterTransferActive:" << flags.parameterTransferActive
                     << "missionBusy:" << flags.missionBusy << "fenceBusy:" << flags.fenceBusy
                     << "rallyBusy:" << flags.rallyBusy << "signingPending:" << flags.signingPending
                     << state->policy.debugState() << "remainingMs:" << status.remainingMs;
