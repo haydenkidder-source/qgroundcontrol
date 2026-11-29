@@ -1024,15 +1024,26 @@ void ExclusionZoneControllerTest::_retryAfterUnverifiedPush()
     QCOMPARE(readExclusionOutcome(approvals, approval), record);
 }
 
+void ExclusionZoneControllerTest::_approvalCreationFailure_data()
+{
+    QTest::addColumn<bool>("emptySavePath");
+    QTest::newRow("blocked-approval-directory") << false;
+    QTest::newRow("empty-mission-save-path") << true;
+}
+
 void ExclusionZoneControllerTest::_approvalCreationFailure()
 {
+    QFETCH(bool, emptySavePath);
     QTemporaryDir testDirectory;
     QVERIFY(testDirectory.isValid());
-    SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
+    auto* appSettings = SettingsManager::instance()->appSettings();
+    appSettings->savePath()->setRawValue(testDirectory.path());
     const QDir approvals = exclusionAuditDirectory();
     QFile obstruction(approvals.path());
-    QVERIFY(obstruction.open(QIODevice::WriteOnly | QIODevice::NewOnly));
-    obstruction.close();
+    if (!emptySavePath) {
+        QVERIFY(obstruction.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        obstruction.close();
+    }
 
     _connectMockLink(MAV_AUTOPILOT_PX4);
     QVERIFY(vehicle());
@@ -1050,32 +1061,56 @@ void ExclusionZoneControllerTest::_approvalCreationFailure()
     QVERIFY(!QTest::currentTestFailed());
     QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
 
-    // Capture the generated path independently of the completion message.
-    const QRegularExpression createWarning(
-        QStringLiteral(
-            R"regex(^Could not create exclusion-zone audit file: "(%1/exclusion-zone-approval-[^"/]+\.json)")regex")
-            .arg(QRegularExpression::escape(approvals.path())));
-    expectLogMessage("Custom.ExclusionZone", QtWarningMsg, createWarning);
+    const QDir rootApprovals(QStringLiteral("/ExclusionZoneApprovals"));
+    const auto entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
+    const bool rootApprovalsExisted = emptySavePath && rootApprovals.exists();
+    const QStringList rootApprovalEntries = rootApprovalsExisted ? rootApprovals.entryList(entries) : QStringList{};
+    if (emptySavePath) {
+        appSettings->savePath()->setRawValue(QString{});
+        QVERIFY(appSettings->missionSavePath().isEmpty());
+    } else {
+        expectLogMessage("Custom.ExclusionZone", QtWarningMsg,
+                         QRegularExpression(QStringLiteral("^Could not create exclusion-zone audit file:")));
+    }
     QVERIFY(controller.pushApproved());
     QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
-    verifyExpectedLogMessage();
+    QVERIFY(!finished.first().first().toBool());
+    const QString message = finished.first().at(1).toString();
+    if (emptySavePath) {
+        QCOMPARE(message, QStringLiteral("No mission save folder is available, so the audit record could not be "
+                                         "written and no zones were sent."));
+        QVERIFY(!QFileInfo::exists(approvals.path()));
+        rootApprovals.refresh();
+        QCOMPARE(rootApprovals.exists(), rootApprovalsExisted);
+        QCOMPARE(rootApprovals.entryList(entries), rootApprovalEntries);
+    } else {
+        verifyExpectedLogMessage();
+        const QString prefix = QStringLiteral("The audit record could not be written to ");
+        const QString suffix = QStringLiteral(", so no zones were sent.");
+        QVERIFY(message.startsWith(prefix + approvals.filePath(QStringLiteral("exclusion-zone-approval-"))));
+        QVERIFY(message.endsWith(QStringLiteral(".json") + suffix));
+        const QString failedPath = message.sliced(prefix.size(), message.size() - prefix.size() - suffix.size());
+        const QString failedFile = QFileInfo(failedPath).fileName();
+        QVERIFY(failedFile.contains(QStringLiteral("-sys%1-").arg(vehicle()->id())));
+        QVERIFY(!QFileInfo::exists(failedPath));
+        QVERIFY(!QFileInfo::exists(approvals.filePath(exclusionOutcomeFile(failedFile))));
+    }
     auto warnings = LogManager::capturedMessages(QStringLiteral("Custom.ExclusionZone"));
     warnings.removeIf([](const LogEntry& entry) { return entry.level != LogEntry::Warning; });
-    const QString failedPath = createWarning.match(warnings.value(0).message).captured(1);
-    QVERIFY(!finished.first().first().toBool());
-    QCOMPARE(finished.first().at(1).toString(),
-             QStringLiteral("The audit record could not be written to %1, so no zones were sent.").arg(failedPath));
-    // Falling through to readback or attempting an outcome under the blocked path would warn again.
-    QCOMPARE(warnings.count(), 1);
+    // A fallthrough to readback or an outcome write would warn again.
+    QCOMPARE(warnings.count(), emptySavePath ? 0 : 1);
 
     QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), 0);
     compareExclusionFenceItems(mockLink()->fenceItems(), seededItems);
     QVERIFY(!QTest::currentTestFailed());
     QVERIFY(!fence->exclusiveBusy());
-    QVERIFY(!QFileInfo::exists(failedPath));
-    QVERIFY(!QFileInfo::exists(approvals.filePath(exclusionOutcomeFile(QFileInfo(failedPath).fileName()))));
+    QVERIFY(!fence->inProgress());
 
-    QVERIFY(obstruction.remove());
+    if (emptySavePath) {
+        appSettings->savePath()->setRawValue(testDirectory.path());
+    } else {
+        QVERIFY(obstruction.remove());
+    }
     QVERIFY(controller.pushApproved());
     QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, TestTimeout::longMs());
     QVERIFY(finished.last().first().toBool());
@@ -1155,13 +1190,22 @@ void ExclusionZoneControllerTest::_destroyedDuringUploadAuditOutcome()
                             QStringLiteral("The fence operation was interrupted."));
 }
 
+void ExclusionZoneControllerTest::_existingOutcomePreserved_data()
+{
+    QTest::addColumn<bool>("verified");
+    QTest::newRow("verified") << true;
+    QTest::newRow("unverified") << false;
+}
+
 void ExclusionZoneControllerTest::_existingOutcomePreserved()
 {
+    QFETCH(bool, verified);
     QTemporaryDir testDirectory;
     QVERIFY(testDirectory.isValid());
     SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
     _connectMockLink(MAV_AUTOPILOT_PX4);
     QVERIFY(vehicle());
+    QVERIFY(mockLink());
     QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
     auto* fence = vehicle()->geoFenceManager();
     QVERIFY(fence);
@@ -1181,6 +1225,9 @@ void ExclusionZoneControllerTest::_existingOutcomePreserved()
         QFile file(approvals.filePath(outcomeFile));
         QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
         QCOMPARE(file.write(existingOutcome), existingOutcome.size());
+        if (!verified) {
+            mockLink()->setFenceItems({});
+        }
     });
     expectLogMessage("Custom.ExclusionZone", QtWarningMsg,
                      QRegularExpression(QStringLiteral("^Could not create exclusion-zone audit file:")));
@@ -1188,11 +1235,20 @@ void ExclusionZoneControllerTest::_existingOutcomePreserved()
     QVERIFY(controller.pushApproved());
     QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
     verifyExpectedLogMessage();
-    QVERIFY(finished.first().first().toBool());
+    QCOMPARE(finished.first().first().toBool(), verified);
     QVERIFY(!outcomeFile.isEmpty());
     const QDir approvals = exclusionAuditDirectory();
     QCOMPARE(approvals.entryList(QDir::Files).count(), 2);
     QCOMPARE(readExclusionAuditFile(approvals, outcomeFile), existingOutcome);
+    const QString completion = verified ? QStringLiteral("The vehicle fence was verified.")
+                                        : QStringLiteral(
+                                              "The fence read back from the vehicle does not match the "
+                                              "fence sent. The zones may be on the vehicle, but "
+                                              "installation could not be verified. Read the fence back in "
+                                              "Plan view before relying on it.");
+    const QString outcomeNotice =
+        QStringLiteral(" The push outcome could not be recorded in %1.").arg(approvals.filePath(outcomeFile));
+    QCOMPARE(finished.first().at(1).toString(), completion + outcomeNotice);
 }
 
 void ExclusionZoneControllerTest::_pushVerification_data()

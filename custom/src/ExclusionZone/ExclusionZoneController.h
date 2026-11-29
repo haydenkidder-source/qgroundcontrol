@@ -25,8 +25,9 @@ class Vehicle;
 /// silently delete the vehicle's inclusion polygon, any other zones, and its breach-return point.
 /// When new rings are present, the merged fence is written under ExclusionZoneApprovals as
 /// exclusion-zone-approval-<UTC yyyyMMdd'T'HHmmsszzz'Z'>-sys<vehicle id>-<UUID>.json and re-read before sending.
-/// The approval uses the GeoFenceController save schema. A matching -outcome.json file records
-/// the result when a push with a written approval ends.
+/// The approval uses the GeoFenceController save schema. When a push that wrote an approval ends,
+/// the controller attempts to write a matching -outcome.json. The operator's completion message
+/// reports any failure to write it.
 /// The push itself goes directly through the target Vehicle's own GeoFenceManager rather than a
 /// throwaway PlanMasterController/GeoFenceController: driving the latter's send would either leak
 /// the throwaway controller or risk overwriting the target vehicle's live mission (its send
@@ -135,7 +136,8 @@ private:
     void _completeVerified(const PlanMasterController::VerifiedFence& snapshot, bool noOp);
     bool _fenceMatches(GeoFenceManager* fenceMgr) const;
     void _failTransaction(const QString& reason, bool addContext = true);
-    static void _writeOutcome(const PushAudit& audit, PushOutcome outcome, const QString& message);
+    [[nodiscard]] static bool _writeOutcome(const PushAudit& audit, PushOutcome outcome, const QString& message,
+                                            QString& outcomePath);
     void _clearTransaction();
 
     QmlObjectListModel* _stagedZones = nullptr;

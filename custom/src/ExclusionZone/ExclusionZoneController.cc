@@ -129,18 +129,24 @@ void ExclusionZoneController::_failTransaction(const QString& reason, bool addCo
     if (addContext && _pushPhase != PushPhase::Loading && _approvedZonesChanged()) {
         message += tr(" Approved staged zones were removed during the push.");
     }
-    _writeOutcome(_pushAudit, sendingStarted ? PushOutcome::Unverified : PushOutcome::Failed, message);
+    QString outcomePath;
+    if (!_writeOutcome(_pushAudit, sendingStarted ? PushOutcome::Unverified : PushOutcome::Failed, message,
+                       outcomePath) &&
+        !outcomePath.isEmpty() && !signalsBlocked()) {
+        message += tr(" The push outcome could not be recorded in %1.").arg(outcomePath);
+    }
     _clearTransaction();
     emit pushFinished(false, message);
 }
 
-void ExclusionZoneController::_writeOutcome(const PushAudit& audit, PushOutcome outcome, const QString& message)
+bool ExclusionZoneController::_writeOutcome(const PushAudit& audit, PushOutcome outcome, const QString& message,
+                                            QString& outcomePath)
 {
     if (audit.approvalPath.isEmpty()) {
-        return;
+        return false;
     }
     const QFileInfo approval(audit.approvalPath);
-    const QString outcomePath = approval.path() + u'/' + approval.completeBaseName() + QStringLiteral("-outcome.json");
+    outcomePath = approval.path() + u'/' + approval.completeBaseName() + QStringLiteral("-outcome.json");
     const QJsonObject record{
         {QStringLiteral("version"), 1},
         {QStringLiteral("approvalFile"), approval.fileName()},
@@ -154,7 +160,7 @@ void ExclusionZoneController::_writeOutcome(const PushAudit& audit, PushOutcome 
         {QStringLiteral("repeated"), audit.repeated},
         {QStringLiteral("zonesSent"), static_cast<qint64>(audit.zonesSent)},
     };
-    writeExclusionAuditFile(outcomePath, record);
+    return writeExclusionAuditFile(outcomePath, record);
 }
 
 void ExclusionZoneController::setTargetVehicle(Vehicle* vehicle)
@@ -429,8 +435,15 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
     }
 
     // 2. Write the audit-trail file.
-    const QString dirPath =
-        SettingsManager::instance()->appSettings()->missionSavePath() + QStringLiteral("/ExclusionZoneApprovals");
+    const QString missionSavePath = SettingsManager::instance()->appSettings()->missionSavePath();
+    if (missionSavePath.isEmpty()) {
+        _failTransaction(
+            tr("No mission save folder is available, so the audit record could not be written and no zones "
+               "were sent."),
+            false);
+        return;
+    }
+    const QString dirPath = missionSavePath + QStringLiteral("/ExclusionZoneApprovals");
     QDir().mkpath(dirPath);
     const int vehicleSysId = static_cast<int>(_transactionVehicle->id());
     const QString filePath =
@@ -683,8 +696,9 @@ void ExclusionZoneController::_completeVerified(const PlanMasterController::Veri
         }
     }
     message = message.trimmed();
-    if (!noOp) {
-        _writeOutcome(audit, PushOutcome::Verified, message);
+    QString outcomePath;
+    if (!noOp && !_writeOutcome(audit, PushOutcome::Verified, message, outcomePath) && !outcomePath.isEmpty()) {
+        message += tr(" The push outcome could not be recorded in %1.").arg(outcomePath);
     }
     emit pushFinished(completed > 0, message);
 }
