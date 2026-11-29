@@ -2,6 +2,7 @@
 
 #include <iterator>
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QRegularExpression>
 #include <QtTest/QSignalSpy>
 
@@ -117,7 +118,7 @@ void MissionManagerTest::_writeItems(MockLinkMissionItemHandler::FailureMode_t f
     QCOMPARE(sendCompleteSpy->count(), 1);
     QCOMPARE(sendCompleteSpy->first().at(0).toBool(), shouldFail);
     // Two ACK intervals catch a stale timeout producing a second terminal result.
-    QVERIFY_NO_SIGNAL_WAIT(*sendCompleteSpy, 2 * PlanManager::kTestAckTimeoutMs);
+    QVERIFY_NO_SIGNAL_WAIT(*sendCompleteSpy, 2 * PlanManager::kTestUploadRequestTimeoutMs);
     QCOMPARE(sendCompleteSpy->count(), 1);
     _multiSpyMissionManager->clearAllSignals();
 }
@@ -125,8 +126,12 @@ void MissionManagerTest::_writeItems(MockLinkMissionItemHandler::FailureMode_t f
 void MissionManagerTest::_roundTripItems(MockLinkMissionItemHandler::FailureMode_t failureMode,
                                          MAV_MISSION_RESULT failureAckResult, bool shouldFail)
 {
-    _writeItems(MockLinkMissionItemHandler::FailNone, failureAckResult, false);
+    using Handler = MockLinkMissionItemHandler;
+    _writeItems(Handler::FailNone, failureAckResult, false);
     _mockLink->setMissionItemFailureMode(failureMode, failureAckResult);
+    _mockLink->clearReceivedMavlinkMessageCounts();
+    QElapsedTimer elapsed;
+    elapsed.start();
     // Read the items back from the vehicle
     _missionManager->loadFromVehicle();
     // requestMissionItems should emit inProgressChanged signal before returning so no need to wait for it
@@ -134,27 +139,32 @@ void MissionManagerTest::_roundTripItems(MockLinkMissionItemHandler::FailureMode
     QVERIFY(_multiSpyMissionManager->onlyEmittedOnce("inProgressChanged"));
     _checkInProgressValues(true);
     _multiSpyMissionManager->clearAllSignals();
+    QTRY_VERIFY_WITH_TIMEOUT(!_missionManager->inProgress(), _missionManagerSignalWaitTime);
+    QSignalSpy* errorSpy = _multiSpyMissionManager->spy("error");
     if (shouldFail) {
-        // This should be a failed run
-        // Wait for read sequence to complete. We should get:
-        //      inProgressChanged(false) signal to signal completion
-        //      error(errorCode, QString) signal
-        //      newMissionItemsAvailable signal
-        QVERIFY_WAIT_SIGNAL((*_multiSpyMissionManager), "inProgressChanged", _missionManagerSignalWaitTime);
         QVERIFY(_multiSpyMissionManager->emitted("newMissionItemsAvailable", "inProgressChanged", "error"));
-        // Validate inProgressChanged signal value
         _checkInProgressValues(false);
-        // Validate error signal values
-        QSignalSpy* spy = _multiSpyMissionManager->spy("error");
-        QList<QVariant> signalArgs = spy->takeFirst();
+        QList<QVariant> signalArgs = errorSpy->takeFirst();
         QCOMPARE(signalArgs.count(), 2);
+        if (failureMode == Handler::FailReadRequestListNoResponse) {
+            QCOMPARE(signalArgs[0].toInt(), PlanManager::MaxRetryExceeded);
+            QCOMPARE(signalArgs[1].toString(),
+                     PlanManager::tr("Mission request list failed, maximum retries exceeded."));
+            QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_REQUEST_LIST),
+                     1 + PlanManager::_maxRetryCount);
+        }
+        if (failureMode == Handler::FailReadRequest0NoResponse || failureMode == Handler::FailReadRequest1NoResponse) {
+            QCOMPARE(signalArgs[0].toInt(), PlanManager::MaxRetryExceeded);
+            QCOMPARE(signalArgs[1].toString(), PlanManager::tr("Mission read failed, maximum retries exceeded."));
+            const int precedingItems = failureMode == Handler::FailReadRequest1NoResponse ? 1 : 0;
+            QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_REQUEST_INT),
+                     precedingItems + 1 + PlanManager::_maxRetryCount);
+            // Allow for timer granularity while distinguishing the old 60 ms budget from 220 ms.
+            QVERIFY(elapsed.elapsed() >= 15 * PlanManager::kTestMissionItemTimeoutMs);
+        }
         qCDebug(UnitTestLog) << signalArgs[1].toString();
     } else {
-        // This should be clean run
-        // Now wait for read sequence to complete. We should get:
-        //      inProgressChanged(false) signal to signal completion
-        //      newMissionItemsAvailable signal
-        QVERIFY_WAIT_SIGNAL((*_multiSpyMissionManager), "inProgressChanged", _missionManagerSignalWaitTime);
+        QCOMPARE(errorSpy->count(), 0);
         QVERIFY(_multiSpyMissionManager->emitted("newMissionItemsAvailable", "inProgressChanged"));
         _checkInProgressValues(false);
     }
@@ -254,6 +264,7 @@ void MissionManagerTest::_testReadFailureHandlingWorker()
     };*/
     static const ReadTestCase_t rgTestCases[] = {
         {"No Failure", MockLinkMissionItemHandler::FailNone, false},
+        {"FailReadRequest1Delayed", MockLinkMissionItemHandler::FailReadRequest1Delayed, false},
         {"FailReadRequestListNoResponse", MockLinkMissionItemHandler::FailReadRequestListNoResponse, true},
         {"FailReadRequestListFirstResponse", MockLinkMissionItemHandler::FailReadRequestListFirstResponse, false},
         {"FailReadRequest0NoResponse", MockLinkMissionItemHandler::FailReadRequest0NoResponse, true},
@@ -327,7 +338,8 @@ void MissionManagerTest::_testErrorAckFailureStrings()
     for (size_t i = 0; i < std::size(rgTestCases); i++) {
         const ErrorStringTestCase_t* pCase = &rgTestCases[i];
         qCDebug(UnitTestLog) << "TEST CASE _testErrorAckFailureStrings" << pCase->ackResultStr;
-        _writeItems(MockLinkMissionItemHandler::FailWriteRequest1ErrorAck, pCase->ackResult, true /* shouldFail */);
+        _writeItems(MockLinkMissionItemHandler::FailWriteRequest1ErrorAck, pCase->ackResult, true /* shouldFail */,
+                    PlanManager::VehicleAckError);
         _mockLink->resetMissionItemHandler();
     }
 }
@@ -379,10 +391,13 @@ void MissionManagerTest::_testUploadRecovery()
     };
 
     const RecoveryCase cases[] = {
+        {Handler::FailWriteRequest1Delayed, false, -1, 1, itemCount, false},
         {Handler::FailWriteMissionCountFirstResponse, false, -1, 2, itemCount, false},
         {Handler::FailWriteMissionCountNoResponse, false, PlanManager::MaxRetryExceeded,
          1 + PlanManager::_maxRetryCount, 0, false},
         {Handler::FailWriteRequest1FirstResponse, false, -1, 2, 1 + itemCount, !mission},
+        {Handler::FailWriteItem1Dropped, false, -1, 1, 1 + itemCount, false},
+        {Handler::FailWriteItem1DuplicateNak, false, -1, 1, 1 + itemCount, false},
         {Handler::FailWriteRequest1NoResponse, false, PlanManager::MaxRetryExceeded, attempts, attempts, !mission, 2},
         {Handler::FailWriteRestartEarlyAck, false, PlanManager::VehicleAckError, 2, 1, !mission},
         {Handler::FailWriteFinalAckFirstResponse, false, apm ? -1 : PlanManager::ProtocolError, apm ? 2 : 1,
@@ -435,10 +450,12 @@ void MissionManagerTest::_testUploadRecovery()
                 item->setParam7(50);
                 items.append(item);
             }
+            QElapsedTimer elapsed;
+            elapsed.start();
             manager.writeMissionItems(items);
             QVERIFY(manager.inProgress());
             QVERIFY(!manager.uploadRequiresReadback());
-            QVERIFY_SIGNAL_COUNT_WAIT(completeSpy, 1, TestTimeout::mediumMs());
+            QTRY_VERIFY_WITH_TIMEOUT(!completeSpy.isEmpty(), TestTimeout::mediumMs());
             QVERIFY(!manager.inProgress());
             const bool shouldFail = testCase.errorCode >= 0;
             QCOMPARE(completeSpy.count(), 1);
@@ -450,8 +467,18 @@ void MissionManagerTest::_testUploadRecovery()
             QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), testCase.counts);
             QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_ITEM_INT), testCase.items);
             QCOMPARE(manager.uploadRequiresReadback(), testCase.readback);
+            if (testCase.mode == Handler::FailWriteMissionCountNoResponse ||
+                testCase.mode == Handler::FailWriteRequest1NoResponse) {
+                const auto expectedMessage =
+                    testCase.mode == Handler::FailWriteMissionCountNoResponse
+                        ? PlanManager::tr("Mission write mission count failed, maximum retries exceeded.")
+                        : PlanManager::tr("Mission write failed, maximum upload restarts exceeded.");
+                QCOMPARE(errorSpy.first().at(1).toString(), expectedMessage);
+                // Allow for timer granularity while distinguishing the old 50 ms wait from 100 ms.
+                QVERIFY(elapsed.elapsed() >= 3 * PlanManager::kTestAckTimeoutMs * testCase.counts / 2);
+            }
             // Two ACK intervals expose a stale timeout or delayed ACK producing a second terminal result.
-            QVERIFY_NO_SIGNAL_WAIT(completeSpy, 2 * PlanManager::kTestAckTimeoutMs);
+            QVERIFY_NO_SIGNAL_WAIT(completeSpy, 2 * PlanManager::kTestUploadRequestTimeoutMs);
             QCOMPARE(completeSpy.count(), 1);
             QCOMPARE(errorSpy.count(), int(shouldFail));
 
@@ -472,6 +499,97 @@ void MissionManagerTest::_testUploadRecovery()
                 QCOMPARE(completeSpy.count(), 1);
             }
         }
+    }
+}
+
+void MissionManagerTest::_testInvalidSequenceAfterResend_data()
+{
+    QTest::addColumn<int>("firmware");
+    QTest::addColumn<bool>("download");
+
+    QTest::newRow("PX4-upload") << int(MAV_AUTOPILOT_PX4) << false;
+    QTest::newRow("Generic-upload") << int(MAV_AUTOPILOT_GENERIC) << false;
+    QTest::newRow("PX4-download") << int(MAV_AUTOPILOT_PX4) << true;
+    QTest::newRow("Generic-download") << int(MAV_AUTOPILOT_GENERIC) << true;
+}
+
+void MissionManagerTest::_testInvalidSequenceAfterResend()
+{
+    QFETCH(int, firmware);
+    QFETCH(bool, download);
+    _initForFirmwareType(static_cast<MAV_AUTOPILOT>(firmware));
+    QVERIFY(_vehicle);
+
+    class TestPlanManager : public PlanManager
+    {
+    public:
+        using PlanManager::_uploadItemResent;
+        using PlanManager::PlanManager;
+    };
+
+    TestPlanManager manager(_vehicle, MAV_MISSION_TYPE_MISSION);
+    QSignalSpy sendSpy(&manager, &PlanManager::sendComplete);
+    QSignalSpy errorSpy(&manager, &PlanManager::error);
+
+    using Handler = MockLinkMissionItemHandler;
+    constexpr int itemCount = 3;
+    const int inputCount = itemCount + int(!_vehicle->firmwarePlugin()->sendHomePositionToVehicle());
+    const auto startUpload = [&](Handler::FailureMode_t mode) {
+        sendSpy.clear();
+        errorSpy.clear();
+        _mockLink->clearReceivedMavlinkMessageCounts();
+        _mockLink->setMissionItemFailureMode(mode, MAV_MISSION_INVALID_SEQUENCE);
+
+        QList<MissionItem*> items;
+        for (int seq = 0; seq < inputCount; ++seq) {
+            items.append(new MissionItem(seq, MAV_CMD_NAV_WAYPOINT, MAV_FRAME_GLOBAL_RELATIVE_ALT, 0, 0, 0, 0, 47.0,
+                                         8.0, 50.0, true, false, &manager));
+        }
+        manager.writeMissionItems(items);
+    };
+
+    startUpload(Handler::FailWriteItem1Dropped);
+    QVERIFY_SIGNAL_COUNT_WAIT(sendSpy, 1, TestTimeout::mediumMs());
+    QCOMPARE(sendSpy.count(), 1);
+    QCOMPARE(sendSpy.first().at(0).toBool(), false);
+    QVERIFY(errorSpy.isEmpty());
+    QVERIFY(!manager.inProgress());
+    QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), 1);
+    QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_ITEM_INT), itemCount + 1);
+    QVERIFY(!manager._uploadItemResent);
+
+    if (download) {
+        _mockLink->setMissionItemFailureMode(Handler::FailReadRequest0ErrorAck, MAV_MISSION_INVALID_SEQUENCE);
+        QSignalSpy readSpy(&manager, &PlanManager::newMissionItemsAvailable);
+        for (const bool staleResend : {false, true}) {
+            readSpy.clear();
+            errorSpy.clear();
+            manager.loadFromVehicle();
+            if (staleResend) {
+                // Exercise the ACK guard independently of transaction cleanup.
+                manager._uploadItemResent = true;
+            }
+            QVERIFY_SIGNAL_COUNT_WAIT(readSpy, 1, TestTimeout::mediumMs());
+            QCOMPARE(readSpy.count(), 1);
+            QCOMPARE(readSpy.first().at(0).toBool(), false);
+            QVERIFY(!manager.inProgress());
+            QCOMPARE(errorSpy.count(), 1);
+            QCOMPARE(errorSpy.first().at(0).toInt(), PlanManager::VehicleAckError);
+            QCOMPARE(errorSpy.first().at(1).toString(), PlanManager::tr("Received mission item out of sequence."));
+        }
+        return;
+    }
+
+    for (const bool restart : {false, true}) {
+        startUpload(restart ? Handler::FailWriteItem1DroppedThenRestartErrorAck : Handler::FailWriteRequest1ErrorAck);
+        QVERIFY_SIGNAL_COUNT_WAIT(sendSpy, 1, TestTimeout::mediumMs());
+        QCOMPARE(sendSpy.count(), 1);
+        QCOMPARE(sendSpy.first().at(0).toBool(), true);
+        QVERIFY(!manager.inProgress());
+        QCOMPARE(errorSpy.count(), 1);
+        QCOMPARE(errorSpy.first().at(0).toInt(), PlanManager::VehicleAckError);
+        QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), restart ? 2 : 1);
+        QCOMPARE(_mockLink->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_ITEM_INT), restart ? 3 : 1);
     }
 }
 

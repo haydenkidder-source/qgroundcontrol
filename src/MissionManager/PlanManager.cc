@@ -120,6 +120,7 @@ void PlanManager::_writeMissionCount(void)
     qCDebug(PlanManagerLog) << QStringLiteral("_writeMissionCount %1 count:_retryCount").arg(_planTypeString()) << _writeMissionItems.count() << _retryCount;
 
     _uploadRequestSeen = false;
+    _uploadItemResent = false;
 
     SharedLinkInterfacePtr sharedLink = _vehicle->vehicleLinkManager()->primaryLink().lock();
     if (sharedLink) {
@@ -302,25 +303,29 @@ void PlanManager::_ackTimeout(void)
 void PlanManager::_startAckTimeout(AckType_t ack)
 {
     // Use much shorter timeouts in unit tests since MockLink responds instantly
-    const int retryTimeout = QGC::runningUnitTests() ? 10 : _retryTimeoutMilliseconds;
-    const int ackTimeout = QGC::runningUnitTests() ? kTestAckTimeoutMs : _ackTimeoutMilliseconds;
+    const bool unitTest = QGC::runningUnitTests();
+    const int ackTimeout = unitTest ? kTestAckTimeoutMs : _ackTimeoutMilliseconds;
 
     switch (ack) {
-    case AckMissionItem:
-        // We are actively trying to get the mission item, so we don't want to wait as long.
-        _ackTimeoutTimer->setInterval(retryTimeout);
-        break;
-    case AckNone:
-        // FALLTHROUGH
-    case AckMissionCount:
-        // FALLTHROUGH
-    case AckMissionRequest:
-        // FALLTHROUGH
-    case AckMissionClearAll:
-        // FALLTHROUGH
-    case AckGuidedItem:
-        _ackTimeoutTimer->setInterval(ackTimeout);
-        break;
+        case AckMissionItem: {
+            const int timeout =
+                _retryCount == 0 ? _retryTimeoutMilliseconds : _missionItemRetryTimeoutsMilliseconds[_retryCount - 1];
+            _ackTimeoutTimer->setInterval(unitTest ? timeout * kTestMissionItemTimeoutMs / _retryTimeoutMilliseconds
+                                                   : timeout);
+            break;
+        }
+        case AckMissionRequest:
+            _ackTimeoutTimer->setInterval(unitTest ? kTestUploadRequestTimeoutMs : _uploadRequestTimeoutMilliseconds);
+            break;
+        case AckNone:
+            // FALLTHROUGH
+        case AckMissionCount:
+            // FALLTHROUGH
+        case AckMissionClearAll:
+            // FALLTHROUGH
+        case AckGuidedItem:
+            _ackTimeoutTimer->setInterval(ackTimeout);
+            break;
     }
 
     _expectedAck = ack;
@@ -582,12 +587,6 @@ void PlanManager::_handleMissionRequest(const mavlink_message_t& message)
     _uploadRequestSeen = true;
 
     _lastMissionRequest = missionRequestSeq;
-    if (!_itemIndicesToWrite.contains(missionRequestSeq)) {
-        qCDebug(PlanManagerLog) << QStringLiteral("_handleMissionRequest %1 sequence number requested which has already been sent, sending again:").arg(_planTypeString()) << missionRequestSeq;
-    } else {
-        _itemIndicesToWrite.removeOne(missionRequestSeq);
-    }
-
     _sendMissionItem(missionRequestSeq);
 }
 
@@ -596,6 +595,10 @@ void PlanManager::_handleMissionRequest(const mavlink_message_t& message)
 /// final MISSION_ACK times out (the vehicle may have stored it but the ack got dropped on the way back).
 void PlanManager::_sendMissionItem(int seq)
 {
+    if (!_itemIndicesToWrite.removeOne(seq)) {
+        _uploadItemResent = true;
+    }
+
     MissionItem* item = _writeMissionItems[seq];
     qCDebug(PlanManagerLog) << QStringLiteral("_sendMissionItem %1 sequenceNumber:command").arg(_planTypeString())
                             << seq << item->command();
@@ -628,11 +631,11 @@ void PlanManager::_handleMissionAck(const mavlink_message_t& message)
         return;
     }
 
-    if (_vehicle->apmFirmware() && missionAck.type == MAV_MISSION_INVALID_SEQUENCE) {
-        // ArduPilot sends these Acks which can happen just due to noisy links causing duplicated requests being responded to.
-        // As far as I'm concerned this is incorrect protocol implementation but we need to deal with it anyway. So we just
-        // ignore it and if things really go haywire the timeouts will fire to fail the overall transaction.
-        qCDebug(PlanManagerLog) << QStringLiteral("_handleMissionAck ArduPilot sending possibly bogus MAV_MISSION_INVALID_SEQUENCE").arg(_planTypeString()) << _planType;
+    if (missionAck.type == MAV_MISSION_INVALID_SEQUENCE &&
+        ((_expectedAck == AckMissionRequest && _uploadItemResent) || _vehicle->apmFirmware())) {
+        // The ACK has no item sequence and can arrive after the next request. ArduPilot can also reject a link-level
+        // duplicate.
+        qCDebug(PlanManagerLog) << "Ignoring possible duplicate item NAK for" << _planTypeString();
         return;
     }
 
@@ -876,6 +879,7 @@ void PlanManager::_finishTransaction(bool success, bool apmGuidedItemWrite)
 {
     _ackTimeoutTimer->stop();
     _expectedAck = AckNone;
+    _uploadItemResent = false;
     emit progressPctChanged(1);
     _disconnectFromMavlink();
 
