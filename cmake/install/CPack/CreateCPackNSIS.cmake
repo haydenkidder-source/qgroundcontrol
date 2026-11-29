@@ -93,6 +93,7 @@ qgc_use_uninstaller_parent:
 
 qgc_have_previous_install_dir:
     ClearErrors
+    ; Older uninstallers delete user data unless this flag is set.
     ExecWait '$R0 /S -LEAVE_DATA=1 _?=$R3' $R2
     IfErrors qgc_uninstall_failed
     IntCmp $R2 0 qgc_uninstall_succeeded qgc_uninstall_failed qgc_uninstall_failed
@@ -133,6 +134,12 @@ set(_qgc_nsis_extra_install
 )
 string(CONFIGURE "${_qgc_nsis_extra_install}" CPACK_NSIS_EXTRA_INSTALL_COMMANDS @ONLY)
 
+# Match QGCApplication's QSettings name for this build variant.
+set(_qgc_nsis_settings_name "${QGC_APP_NAME}")
+if(NOT QGC_STABLE_BUILD)
+    string(APPEND _qgc_nsis_settings_name " Daily")
+endif()
+
 set(_qgc_nsis_extra_uninstall
     [=[
     !include "FileFunc.nsh"
@@ -150,16 +157,25 @@ set(_qgc_nsis_extra_uninstall
         "Software\Microsoft\Windows\CurrentVersion\Uninstall\@CMAKE_PROJECT_NAME@" "AddToPathCurrentUser"
     ReadRegStr $INSTALL_DESKTOP SHCTX \
         "Software\Microsoft\Windows\CurrentVersion\Uninstall\@CMAKE_PROJECT_NAME@" "InstallToDesktop"
+    IfSilent 0 qgc_check_settings_checkbox
     ${GetParameters} $R0
-    ${GetOptions} $R0 "-LEAVE_DATA=" $R1
-    StrCmp $R1 "1" qgc_keep_app_data
+    ; Match the complete flag, even when it is the first or last argument.
+    StrCpy $R0 " $R0 "
+    ${GetOptions} $R0 " -DELETE_DATA=1 " $R1
+    IfErrors qgc_keep_app_data qgc_delete_app_settings
+
+qgc_check_settings_checkbox:
+    StrCmp $QGCRemoveSettings ${BST_CHECKED} 0 qgc_keep_app_data
+
+qgc_delete_app_settings:
     SetShellVarContext current
     ${DisableX64FSRedirection}
-    RMDir /r /REBOOTOK "$APPDATA\@QGC_ORG_NAME@"
+    Delete "$APPDATA\@QGC_ORG_NAME@\@_qgc_nsis_settings_name@.ini"
     ${EnableX64FSRedirection}
     SetShellVarContext all
 
 qgc_keep_app_data:
+    ClearErrors
     DeleteRegKey HKLM \
         "Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\@CMAKE_PROJECT_NAME@.exe"
 ]=]
@@ -249,5 +265,50 @@ set(CPACK_NSIS_UNINSTALL_NAME "${CMAKE_PROJECT_NAME}-Uninstall")
 set(CPACK_NSIS_MUI_HEADERIMAGE "${QGC_WINDOWS_INSTALL_HEADER_PATH}")
 set(CPACK_NSIS_MANIFEST_DPI_AWARE ON)
 set(CPACK_NSIS_IGNORE_LICENSE_PAGE ON)
+
+# Replace the confirmation page in CPack's template to keep its other pages and hooks intact.
+set(_qgc_nsis_confirm_page
+    [=[
+!include "nsDialogs.nsh"
+Var QGCRemoveSettingsCheckbox
+Var QGCRemoveSettings
+
+UninstPage custom un.QGCConfirmPage un.QGCConfirmPageLeave
+
+Function un.QGCConfirmPage
+    !insertmacro MUI_HEADER_TEXT "Uninstall @CPACK_PACKAGE_NAME@" "Confirm removal of this installation"
+    nsDialogs::Create 1018
+    Pop $0
+    StrCmp $0 "error" 0 +2
+    Abort
+
+    ${NSD_CreateLabel} 0 0 100% 12u "Installation folder"
+    Pop $0
+    ${NSD_CreateLabel} 0 14u 100% 28u "$INSTDIR"
+    Pop $0
+    ${NSD_CreateCheckbox} 0 48u 100% 12u "Remove my settings"
+    Pop $QGCRemoveSettingsCheckbox
+    ${NSD_SetState} $QGCRemoveSettingsCheckbox ${BST_UNCHECKED}
+    nsDialogs::Show
+FunctionEnd
+
+Function un.QGCConfirmPageLeave
+    ${NSD_GetState} $QGCRemoveSettingsCheckbox $QGCRemoveSettings
+FunctionEnd
+]=]
+)
+set(_qgc_nsis_template_dir "${CMAKE_CURRENT_BINARY_DIR}/qgc-nsis")
+file(READ "${CMAKE_ROOT}/Modules/Internal/CPack/NSIS.template.in" _qgc_nsis_template)
+set(_qgc_nsis_confirm_marker "!insertmacro MUI_UNPAGE_CONFIRM")
+string(FIND "${_qgc_nsis_template}" "${_qgc_nsis_confirm_marker}" _qgc_nsis_confirm_position)
+if(_qgc_nsis_confirm_position EQUAL -1)
+    message(FATAL_ERROR "CPack's NSIS template has no uninstall confirmation page to customize")
+endif()
+string(REPLACE "${_qgc_nsis_confirm_marker}" "${_qgc_nsis_confirm_page}" _qgc_nsis_template "${_qgc_nsis_template}")
+file(WRITE "${_qgc_nsis_template_dir}/NSIS.template.in" "${_qgc_nsis_template}")
+if(NOT DEFINED CPACK_MODULE_PATH)
+    set(CPACK_MODULE_PATH "${CMAKE_MODULE_PATH}")
+endif()
+list(PREPEND CPACK_MODULE_PATH "${_qgc_nsis_template_dir}")
 
 include(CPack)

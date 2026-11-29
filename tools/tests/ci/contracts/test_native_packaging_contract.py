@@ -16,6 +16,7 @@ from ci.publish import attest_helper
 from ..._helpers import REPO_ROOT, get_step, get_steps, load_action, load_workflow
 
 CPACK_DIR = REPO_ROOT / "cmake/install/CPack"
+WINDOWS_INSTALLER_TEST = REPO_ROOT / "deploy/windows/verify-installer.ps1"
 
 
 def test_optional_generators_use_cpack_names_and_runtime_component() -> None:
@@ -153,7 +154,6 @@ def test_windows_installer_uses_only_the_cpack_nsis_path() -> None:
         'set(CPACK_PACKAGE_FILE_NAME "${CMAKE_PROJECT_NAME}-installer-${_qgc_nsis_arch}")' in nsis
     )
     assert "CPACK_NSIS_EXTRA_PREINSTALL_COMMANDS" in nsis
-    assert "-LEAVE_DATA=1" in nsis
     assert "DisableX64FSRedirection" in nsis
     assert "EnableX64FSRedirection" in nsis
     assert "QGCCrashDumps" in nsis
@@ -164,7 +164,7 @@ def test_windows_installer_uses_only_the_cpack_nsis_path() -> None:
     assert "-DQGC_CPACK_GENERATOR=NSIS" in get_step(steps, "Configure")["with"]["extra-args"]
     assert get_step(steps, "Create Installer")["with"]["target"] == "qgc-package"
     assert "./.github/actions/cmake-install" not in [step.get("uses") for step in steps]
-    installer_test = (REPO_ROOT / "deploy/windows/verify-installer.ps1").read_text()
+    installer_test = WINDOWS_INSTALLER_TEST.read_text(encoding="utf-8")
     install = get_step(steps, "Install, upgrade, and verify installer")
     assert get_step(steps, "Uninstall and verify cleanup")["run"].endswith("-Phase Uninstall")
     assert "[Environment+SpecialFolder]::ApplicationData" in installer_test
@@ -192,7 +192,233 @@ def test_windows_installer_uses_only_the_cpack_nsis_path() -> None:
     assert "Start Menu directory remains after uninstall" in installer_test
 
 
-def test_windows_nsis_module_generates_cpack_config(tmp_path) -> None:
+def _assert_windows_installer_smoke_uninstall(script: str) -> None:
+    _, _, uninstall = script.partition("if ($Phase -eq 'Uninstall') {")
+    default, repeat, opt_in = uninstall.partition("foreach ($attempt in 1..2) {")
+    assert repeat, "runs opt-in uninstall twice"
+    run = r"(?m)^ +\$uninstall = Start-Process -FilePath \$uninstaller\.FullName"
+    directory = r"_\?=\$\(\$uninstaller\.DirectoryName\)"
+    default_run = re.search(rf'{run} -ArgumentList "/S {directory}"', default)
+    assert default_run, "runs default silent uninstall"
+    opt_in_run = re.search(rf'{run} `\n +-ArgumentList "/S -DELETE_DATA=1 {directory}"', opt_in)
+    assert opt_in_run, "runs opt-in silent uninstall"
+    default_checks = default[default_run.end() :]
+    opt_in_checks = opt_in[opt_in_run.end() :]
+
+    marker_missing = "-not (Test-Path -LiteralPath $settingsMarker -PathType Leaf)"
+    for phase, condition, failure in (
+        (
+            default_checks,
+            "-not (Test-Path -LiteralPath $settingsFile -PathType Leaf)",
+            "Default uninstall removed the settings file",
+        ),
+        (default_checks, marker_missing, "Default uninstall removed the upgrade marker"),
+        (
+            opt_in_checks,
+            "Test-Path -LiteralPath $settingsFile",
+            "Opt-in uninstall left the settings file",
+        ),
+        (opt_in_checks, marker_missing, "Opt-in uninstall removed the upgrade marker"),
+    ):
+        assert re.search(
+            rf"(?m)^ +if \({re.escape(condition)}\) \{{\n"
+            rf' +Write-Error "{re.escape(failure)}"\n +exit 1\n +\}}',
+            phase,
+        ), failure
+
+
+def test_windows_installer_smoke_verifies_uninstall_data() -> None:
+    _assert_windows_installer_smoke_uninstall(WINDOWS_INSTALLER_TEST.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "Default uninstall removed the settings file",
+        "Default uninstall removed the upgrade marker",
+        "Opt-in uninstall left the settings file",
+        "Opt-in uninstall removed the upgrade marker",
+    ],
+)
+def test_windows_installer_smoke_rejects_missing_file_check(failure: str) -> None:
+    script = WINDOWS_INSTALLER_TEST.read_text(encoding="utf-8")
+    mutated, count = re.subn(
+        rf'(?m)^ +if [^\n]+\{{\n +Write-Error "{re.escape(failure)}"\n +exit 1\n +\}}\n',
+        "",
+        script,
+    )
+    assert count == 1
+    with pytest.raises(AssertionError, match=re.escape(failure)):
+        _assert_windows_installer_smoke_uninstall(mutated)
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "failure"),
+    [
+        pytest.param(
+            r'(?m)^ +\$uninstall = Start-Process [^\n]+-ArgumentList "/S _\?=[^\n]+\n[^\n]+\n',
+            "",
+            "runs default silent uninstall",
+            id="missing-default-run",
+        ),
+        pytest.param(
+            r'(?m)^ +\$uninstall = Start-Process [^\n]+`\n +\-ArgumentList "/S -DELETE_DATA=1 [^\n]+\n',
+            "",
+            "runs opt-in silent uninstall",
+            id="missing-opt-in-run",
+        ),
+        pytest.param(r"1\.\.2", "1..1", "runs opt-in uninstall twice", id="missing-repeat"),
+    ],
+)
+def test_windows_installer_smoke_rejects_missing_uninstall_run(
+    original: str, replacement: str, failure: str
+) -> None:
+    script = WINDOWS_INSTALLER_TEST.read_text(encoding="utf-8")
+    mutated, count = re.subn(original, replacement, script)
+    assert count == 1
+    with pytest.raises(AssertionError, match=re.escape(failure)):
+        _assert_windows_installer_smoke_uninstall(mutated)
+
+
+def _assert_windows_uninstall_data_contract(nsis: str) -> None:
+    assert "UninstPage custom un.QGCConfirmPage un.QGCConfirmPageLeave" in nsis, (
+        "confirmation page wires the checkbox callbacks"
+    )
+    assert re.search(
+        r'\$\{NSD_CreateCheckbox\} [^\n]+ "Remove my settings"\n'
+        r"    Pop \$QGCRemoveSettingsCheckbox\n"
+        r"    \$\{NSD_SetState\} \$QGCRemoveSettingsCheckbox \$\{BST_UNCHECKED\}",
+        nsis,
+    ), "confirmation checkbox starts unchecked"
+    assert (
+        "Function un.QGCConfirmPageLeave\n"
+        "    ${NSD_GetState} $QGCRemoveSettingsCheckbox $QGCRemoveSettings\n"
+        "FunctionEnd" in nsis
+    ), "confirmation records the checkbox state"
+    assert "IfSilent 0 qgc_check_settings_checkbox\n    ${GetParameters} $R0" in nsis, (
+        "only silent uninstall reads the command line"
+    )
+    assert 'StrCpy $R0 " $R0 "\n    ${GetOptions} $R0 " -DELETE_DATA=1 " $R1' in nsis, (
+        "silent opt-in matches the complete delete flag"
+    )
+    assert (
+        "IfErrors qgc_keep_app_data qgc_delete_app_settings\n\nqgc_check_settings_checkbox:" in nsis
+    ), "silent uninstall keeps data when the flag is absent"
+    assert (
+        "qgc_check_settings_checkbox:\n"
+        "    StrCmp $QGCRemoveSettings ${BST_CHECKED} 0 qgc_keep_app_data\n\n"
+        "qgc_delete_app_settings:" in nsis
+    ), "interactive uninstall keeps data when the checkbox is unchecked"
+    delete_settings = r'Delete "$APPDATA\@QGC_ORG_NAME@\@_qgc_nsis_settings_name@.ini"'
+    assert re.findall(r"^\s*((?:Delete|RMDir)\s+[^\n]*\$APPDATA[^\n]*)$", nsis, re.M | re.I) == [
+        delete_settings
+    ], "only the application INI under AppData may be removed"
+    assert (
+        "qgc_delete_app_settings:\n"
+        "    SetShellVarContext current\n"
+        "    ${DisableX64FSRedirection}\n"
+        f"    {delete_settings}\n"
+        "    ${EnableX64FSRedirection}\n"
+        "    SetShellVarContext all\n\n"
+        "qgc_keep_app_data:" in nsis
+    ), "the opt-in branch alone removes the current user's INI"
+    assert "ExecWait '$R0 /S -LEAVE_DATA=1 _?=$R3' $R2" in nsis, (
+        "upgrades tell older uninstallers to keep data"
+    )
+
+
+def test_windows_nsis_uninstall_data_contract() -> None:
+    _assert_windows_uninstall_data_contract((CPACK_DIR / "CreateCPackNSIS.cmake").read_text())
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "failure"),
+    [
+        pytest.param(
+            "UninstPage custom un.QGCConfirmPage un.QGCConfirmPageLeave",
+            "!insertmacro MUI_UNPAGE_CONFIRM",
+            "confirmation page wires the checkbox callbacks",
+            id="stock-confirmation-page",
+        ),
+        pytest.param(
+            "${BST_UNCHECKED}",
+            "${BST_CHECKED}",
+            "confirmation checkbox starts unchecked",
+            id="prechecked-checkbox",
+        ),
+        pytest.param(
+            "    ${NSD_GetState} $QGCRemoveSettingsCheckbox $QGCRemoveSettings\n",
+            "",
+            "confirmation records the checkbox state",
+            id="discarded-checkbox-state",
+        ),
+        pytest.param(
+            "    IfSilent 0 qgc_check_settings_checkbox\n",
+            "",
+            "only silent uninstall reads the command line",
+            id="interactive-command-line-opt-in",
+        ),
+        pytest.param(
+            'GetOptions} $R0 " -DELETE_DATA=1 "',
+            'GetOptions} $R0 "-DELETE_DATA="',
+            "silent opt-in matches the complete delete flag",
+            id="partial-silent-opt-in",
+        ),
+        pytest.param(
+            "IfErrors qgc_keep_app_data qgc_delete_app_settings",
+            "IfErrors qgc_delete_app_settings qgc_keep_app_data",
+            "silent uninstall keeps data when the flag is absent",
+            id="silent-delete-by-default",
+        ),
+        pytest.param(
+            "StrCmp $QGCRemoveSettings ${BST_CHECKED} 0 qgc_keep_app_data",
+            "StrCmp $QGCRemoveSettings ${BST_CHECKED} qgc_keep_app_data 0",
+            "interactive uninstall keeps data when the checkbox is unchecked",
+            id="interactive-delete-by-default",
+        ),
+        pytest.param(
+            "    IfSilent 0 qgc_check_settings_checkbox",
+            '    RMDir /r /REBOOTOK "$APPDATA\\@QGC_ORG_NAME@"\n'
+            "    IfSilent 0 qgc_check_settings_checkbox",
+            "only the application INI under AppData may be removed",
+            id="recursive-shared-directory-removal",
+        ),
+        pytest.param(
+            "@_qgc_nsis_settings_name@.ini",
+            "*.ini",
+            "only the application INI under AppData may be removed",
+            id="settings-wildcard",
+        ),
+        pytest.param(
+            "SetShellVarContext current",
+            "SetShellVarContext all",
+            "the opt-in branch alone removes the current user's INI",
+            id="all-users-settings-removal",
+        ),
+        pytest.param(
+            "/S -LEAVE_DATA=1 _?=$R3",
+            "/S _?=$R3",
+            "upgrades tell older uninstallers to keep data",
+            id="upgrade-without-legacy-flag",
+        ),
+    ],
+)
+def test_windows_nsis_uninstall_data_contract_rejects_regressions(
+    original: str, replacement: str, failure: str
+) -> None:
+    nsis = (CPACK_DIR / "CreateCPackNSIS.cmake").read_text()
+    assert original in nsis
+    with pytest.raises(AssertionError, match=re.escape(failure)):
+        _assert_windows_uninstall_data_contract(nsis.replace(original, replacement, 1))
+
+
+@pytest.mark.parametrize(
+    ("stable", "settings_name"),
+    [("ON", "Custom-QGroundControl"), ("OFF", "Custom-QGroundControl Daily")],
+)
+def test_windows_nsis_module_generates_cpack_config(
+    tmp_path, stable: str, settings_name: str
+) -> None:
     architectures = (
         ("amd64", "FALSE", "AMD64", "AMD64", "AMD64"),
         ("arm64", "FALSE", "ARM64", "arm64", "ARM64"),
@@ -210,13 +436,15 @@ def test_windows_nsis_module_generates_cpack_config(tmp_path) -> None:
         (source_dir / "CMakeLists.txt").write_text(
             f"""
 cmake_minimum_required(VERSION 3.25)
-project(QGroundControl VERSION 5.0.0 DESCRIPTION "QGC" HOMEPAGE_URL "https://qgroundcontrol.com"
+project(Custom-QGroundControl VERSION 5.0.0 DESCRIPTION "QGC" HOMEPAGE_URL "https://qgroundcontrol.com"
         LANGUAGES NONE)
 list(APPEND CMAKE_MODULE_PATH "{CPACK_DIR.as_posix()}")
 set(CMAKE_CROSSCOMPILING {cross_compiling})
 set(CMAKE_HOST_SYSTEM_PROCESSOR {host_processor})
 set(CMAKE_SYSTEM_PROCESSOR {target_processor})
 set(QGC_ORG_NAME QGroundControl)
+set(QGC_APP_NAME Custom-QGroundControl)
+set(QGC_STABLE_BUILD {stable})
 set(QGC_WINDOWS_ICON_PATH "{(REPO_ROOT / "deploy/windows/WindowsQGC.ico").as_posix()}")
 set(QGC_WINDOWS_INSTALL_HEADER_PATH "{(REPO_ROOT / "deploy/windows/installheader.bmp").as_posix()}")
 install(FILES payload.txt DESTINATION . COMPONENT Runtime)
@@ -234,8 +462,24 @@ include(CreateCPackNSIS)
 
         config = (build_dir / "CPackConfig.cmake").read_text()
         assert 'set(CPACK_GENERATOR "NSIS")' in config
-        assert f'set(CPACK_PACKAGE_FILE_NAME "QGroundControl-installer-{package_arch}")' in config
-        assert "-LEAVE_DATA=1" in config
+        assert (
+            f'set(CPACK_PACKAGE_FILE_NAME "Custom-QGroundControl-installer-{package_arch}")'
+            in config
+        )
+        assert r"ExecWait '\$R0 /S -LEAVE_DATA=1 _?=\$R3' \$R2" in config
+        assert r"\" -DELETE_DATA=1 \"" in config
+        assert re.findall(r"^\s*(Delete\s+[^\n]*APPDATA[^\n]*)$", config, re.M) == [
+            rf"Delete \"\$APPDATA\\QGroundControl\\{settings_name}.ini\""
+        ]
+        template_dir = build_dir / "qgc-nsis"
+        assert f'set(CPACK_MODULE_PATH "{template_dir.as_posix()};' in config
+        template = (template_dir / "NSIS.template.in").read_text(encoding="utf-8-sig")
+        assert "!insertmacro MUI_UNPAGE_CONFIRM" not in template
+        assert re.search(
+            r"UninstPage custom un\.QGCConfirmPage un\.QGCConfirmPageLeave[\s\S]+"
+            r"!insertmacro MUI_UNPAGE_INSTFILES",
+            template,
+        )
         assert "DisableX64FSRedirection" in config
         assert "EnableX64FSRedirection" in config
         assert "QGCCrashDumps" in config
