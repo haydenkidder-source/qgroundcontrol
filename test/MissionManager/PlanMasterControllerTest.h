@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include <QtCore/QList>
 #include <QtCore/QPointer>
 
@@ -54,12 +56,14 @@ private slots:
     void _testVerifiedFenceMergeUsesWireIdentity();
     void _testDegreesToWire_data();
     void _testDegreesToWire();
-    void _testDegreesToWireRecoversEveryWireInteger();
+    void _testDegreesToWireRecoversSampledWireIntegers();
     void _testSameWirePosition_data();
     void _testSameWirePosition();
     void _testSameWireRing_data();
     void _testSameWireRing();
     void _testFenceRoundTripKeepsWireIntegers();
+    void _testMissionFrameParamsToWire_data();
+    void _testMissionFrameParamsToWire();
     void _testStaleInitialPlanLoadRallyCompletePreservesPlan();
     void _testShowPlanFromVehicleClearsFileAssociation();
 
