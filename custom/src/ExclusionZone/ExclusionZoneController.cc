@@ -10,6 +10,8 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonParseError>
+#include <QtCore/QSignalBlocker>
+#include <QtCore/QUuid>
 #include <QtPositioning/QGeoCoordinate>
 
 #include "AppSettings.h"
@@ -27,6 +29,26 @@
 #include "VehicleLinkManager.h"
 
 QGC_LOGGING_CATEGORY(ExclusionZoneLog, "Custom.ExclusionZone")
+
+namespace {
+
+bool writeExclusionAuditFile(const QString& path, const QJsonObject& record)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+        qCWarning(ExclusionZoneLog) << "Could not create exclusion-zone audit file:" << path << file.errorString();
+        return false;
+    }
+    const QByteArray json = QJsonDocument(record).toJson();
+    const bool written = file.write(json) == json.size() && file.flush();
+    if (!written) {
+        qCWarning(ExclusionZoneLog) << "Could not write exclusion-zone audit file:" << path << file.errorString();
+        file.remove();
+    }
+    return written;
+}
+
+}  // namespace
 
 ExclusionZoneController::ExclusionZoneController(QObject* parent)
     : QObject(parent)
@@ -49,7 +71,8 @@ ExclusionZoneController::ExclusionZoneController(QObject* parent)
 
 ExclusionZoneController::~ExclusionZoneController()
 {
-    _clearTransaction();
+    const QSignalBlocker blocker(this);
+    _failTransaction(tr("The fence operation was interrupted."), false);
 }
 
 Vehicle* ExclusionZoneController::targetVehicle() const
@@ -77,8 +100,7 @@ void ExclusionZoneController::_clearTransaction()
     _approvedZones.clear();
     _approvedPolygons = QJsonArray();
     _approvedRings.clear();
-    _alreadyInstalled = 0;
-    _repeated = 0;
+    _pushAudit = {};
     _pushPhase = PushPhase::Idle;
     _recoveryRequiresReadback = false;
     _transactionVehicle.clear();
@@ -90,6 +112,8 @@ void ExclusionZoneController::_failTransaction(const QString& reason, bool addCo
     if (!_pushInProgress) {
         return;
     }
+    const bool sendingStarted = _pushPhase == PushPhase::Sending || _pushPhase == PushPhase::VerificationPending ||
+                                _pushPhase == PushPhase::Verifying;
     QString message = reason;
     if (addContext &&
         (_recoveryRequiresReadback || (_transactionFenceManager && _transactionFenceManager->uploadRequiresReadback() &&
@@ -105,8 +129,38 @@ void ExclusionZoneController::_failTransaction(const QString& reason, bool addCo
     if (addContext && _pushPhase != PushPhase::Loading && _approvedZonesChanged()) {
         message += tr(" Approved staged zones were removed during the push.");
     }
+    QString outcomePath;
+    if (!_writeOutcome(_pushAudit, sendingStarted ? PushOutcome::Unverified : PushOutcome::Failed, message,
+                       outcomePath) &&
+        !outcomePath.isEmpty() && !signalsBlocked()) {
+        message += tr(" The push outcome could not be recorded in %1.").arg(outcomePath);
+    }
     _clearTransaction();
     emit pushFinished(false, message);
+}
+
+bool ExclusionZoneController::_writeOutcome(const PushAudit& audit, PushOutcome outcome, const QString& message,
+                                            QString& outcomePath)
+{
+    if (audit.approvalPath.isEmpty()) {
+        return false;
+    }
+    const QFileInfo approval(audit.approvalPath);
+    outcomePath = approval.path() + u'/' + approval.completeBaseName() + QStringLiteral("-outcome.json");
+    const QJsonObject record{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("approvalFile"), approval.fileName()},
+        {QStringLiteral("vehicleSysId"), audit.vehicleSysId},
+        {QStringLiteral("outcome"), outcome == PushOutcome::Verified     ? QStringLiteral("verified")
+                                    : outcome == PushOutcome::Unverified ? QStringLiteral("unverified")
+                                                                         : QStringLiteral("failed")},
+        {QStringLiteral("message"), message},
+        {QStringLiteral("finishedUtc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+        {QStringLiteral("alreadyInstalled"), audit.alreadyInstalled},
+        {QStringLiteral("repeated"), audit.repeated},
+        {QStringLiteral("zonesSent"), static_cast<qint64>(audit.zonesSent)},
+    };
+    return writeExclusionAuditFile(outcomePath, record);
 }
 
 void ExclusionZoneController::setTargetVehicle(Vehicle* vehicle)
@@ -313,6 +367,10 @@ bool ExclusionZoneController::_approvedZonesChanged() const
 
 void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QList<FenceShape>& loadedShapes)
 {
+    if (!_transactionVehicle) {
+        _failTransaction(tr("The fence operation was interrupted before sending."));
+        return;
+    }
     if (_approvedZonesChanged()) {
         _failTransaction(tr("The staged zones changed before the merge."));
         return;
@@ -324,14 +382,14 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
             return !polygon.inclusion() && PlanMasterController::sameWireRing(ring, polygon.coordinateList());
         });
         if (installed) {
-            ++_alreadyInstalled;
+            ++_pushAudit.alreadyInstalled;
             continue;
         }
         const bool repeated = std::ranges::any_of(newPolygonIndexes, [this, &ring](qsizetype earlier) {
             return PlanMasterController::sameWireRing(ring, _approvedRings.at(earlier));
         });
         if (repeated) {
-            ++_repeated;
+            ++_pushAudit.repeated;
             continue;
         }
         newPolygonIndexes.append(i);
@@ -377,22 +435,28 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
     }
 
     // 2. Write the audit-trail file.
-    const QString dirPath =
-        SettingsManager::instance()->appSettings()->missionSavePath() + QStringLiteral("/ExclusionZoneApprovals");
-    QDir().mkpath(dirPath);
-    const QString filePath =
-        dirPath + QStringLiteral("/exclusion-zone-approval-%1.json")
-                      .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-hhmmss")));
-    QFile auditFile(filePath);
-    if (!auditFile.open(QIODevice::WriteOnly)) {
-        qCWarning(ExclusionZoneLog) << "Failed to open audit file for write:" << filePath;
-        _clearTransaction();
-        emit pushFinished(false,
-                          tr("The audit record could not be written to %1, so no zones were sent.").arg(filePath));
+    const QString missionSavePath = SettingsManager::instance()->appSettings()->missionSavePath();
+    if (missionSavePath.isEmpty()) {
+        _failTransaction(
+            tr("No mission save folder is available, so the audit record could not be written and no zones "
+               "were sent."),
+            false);
         return;
     }
-    auditFile.write(QJsonDocument(fenceJson).toJson());
-    auditFile.close();
+    const QString dirPath = missionSavePath + QStringLiteral("/ExclusionZoneApprovals");
+    QDir().mkpath(dirPath);
+    const int vehicleSysId = static_cast<int>(_transactionVehicle->id());
+    const QString filePath =
+        dirPath + QStringLiteral("/exclusion-zone-approval-%1-sys%2-%3.json")
+                      .arg(QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd'T'HHmmsszzz'Z'")),
+                           QString::number(vehicleSysId), QUuid::createUuid().toString(QUuid::WithoutBraces));
+    if (!writeExclusionAuditFile(filePath, fenceJson)) {
+        _failTransaction(tr("The audit record could not be written to %1, so no zones were sent.").arg(filePath),
+                         false);
+        return;
+    }
+    _pushAudit.approvalPath = filePath;
+    _pushAudit.vehicleSysId = vehicleSysId;
     qCDebug(ExclusionZoneLog) << "Wrote exclusion-zone audit file:" << filePath;
 
     // 3. Round-trip: read the audit file back from disk (not the in-memory JSON built above) and
@@ -400,9 +464,8 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
     QFile auditFileReadBack(filePath);
     if (!auditFileReadBack.open(QIODevice::ReadOnly)) {
         qCWarning(ExclusionZoneLog) << "Failed to read back audit file:" << filePath;
-        _clearTransaction();
-        emit pushFinished(false,
-                          tr("The audit record could not be read back from %1, so no zones were sent.").arg(filePath));
+        _failTransaction(tr("The audit record could not be read back from %1, so no zones were sent.").arg(filePath),
+                         false);
         return;
     }
     QJsonParseError parseError;
@@ -410,10 +473,9 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
     auditFileReadBack.close();
     if (parseError.error != QJsonParseError::NoError || !auditDoc.isObject()) {
         qCWarning(ExclusionZoneLog) << "Audit file read-back failed to parse:" << parseError.errorString();
-        _clearTransaction();
-        emit pushFinished(
-            false,
-            tr("The audit record could not be checked (%1), so no zones were sent.").arg(parseError.errorString()));
+        _failTransaction(
+            tr("The audit record could not be checked (%1), so no zones were sent.").arg(parseError.errorString()),
+            false);
         return;
     }
     const QJsonObject auditJson = auditDoc.object();
@@ -427,9 +489,8 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
             qCWarning(ExclusionZoneLog) << "Audit round-trip failed:" << loadError;
             sendPolygons->deleteLater();
             sendCircles->deleteLater();
-            _clearTransaction();
-            emit pushFinished(
-                false, tr("The audit record did not match the zones (%1), so no zones were sent.").arg(loadError));
+            _failTransaction(tr("The audit record did not match the zones (%1), so no zones were sent.").arg(loadError),
+                             false);
             return;
         }
         sendPolygons->append(polygon);
@@ -440,9 +501,8 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
             qCWarning(ExclusionZoneLog) << "Audit round-trip failed:" << loadError;
             sendPolygons->deleteLater();
             sendCircles->deleteLater();
-            _clearTransaction();
-            emit pushFinished(
-                false, tr("The audit record did not match the zones (%1), so no zones were sent.").arg(loadError));
+            _failTransaction(tr("The audit record did not match the zones (%1), so no zones were sent.").arg(loadError),
+                             false);
             return;
         }
         sendCircles->append(circle);
@@ -455,10 +515,9 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
             qCWarning(ExclusionZoneLog) << "Audit round-trip breach-return failed:" << breachError;
             sendPolygons->deleteLater();
             sendCircles->deleteLater();
-            _clearTransaction();
-            emit pushFinished(false,
-                              tr("The audit record did not match the breach-return point (%1), so no zones were sent.")
-                                  .arg(breachError));
+            _failTransaction(tr("The audit record did not match the breach-return point (%1), so no zones were sent.")
+                                 .arg(breachError),
+                             false);
             return;
         }
     }
@@ -514,6 +573,7 @@ void ExclusionZoneController::_mergeAndSend(GeoFenceManager* fenceMgr, const QLi
             QTimer::singleShot(0, this, [this, transactionId]() { _startVerification(transactionId); });
         });
 
+    _pushAudit.zonesSent = newPolygonIndexes.count();
     fenceMgr->sendToVehicle(sendBreachReturn, *sendPolygons, *sendCircles);
 
     sendPolygons->deleteLater();
@@ -583,8 +643,7 @@ void ExclusionZoneController::_completeVerified(const PlanMasterController::Veri
 {
     const auto reconciliation = PlanMasterController::applyVerifiedFence(_transactionVehicle, snapshot);
     const auto approvedZones = _approvedZones;
-    const int alreadyInstalled = _alreadyInstalled;
-    const int repeated = _repeated;
+    const PushAudit audit = _pushAudit;
     _clearTransaction();
     int completed = 0;
     for (const auto& zone : approvedZones) {
@@ -626,17 +685,22 @@ void ExclusionZoneController::_completeVerified(const PlanMasterController::Veri
     }
     if (noOp) {
         message +=
-            tr(" Nothing was sent because %n approved zone(s) are already on the vehicle.", "", alreadyInstalled);
+            tr(" Nothing was sent because %n approved zone(s) are already on the vehicle.", "", audit.alreadyInstalled);
     } else {
-        if (alreadyInstalled > 0) {
-            message +=
-                tr(" %n approved zone(s) were already on the vehicle and were not sent again.", "", alreadyInstalled);
+        if (audit.alreadyInstalled > 0) {
+            message += tr(" %n approved zone(s) were already on the vehicle and were not sent again.", "",
+                          audit.alreadyInstalled);
         }
-        if (repeated > 0) {
-            message += tr(" %n repeated zone(s) in this batch were sent once.", "", repeated);
+        if (audit.repeated > 0) {
+            message += tr(" %n repeated zone(s) in this batch were sent once.", "", audit.repeated);
         }
     }
-    emit pushFinished(completed > 0, message.trimmed());
+    message = message.trimmed();
+    QString outcomePath;
+    if (!noOp && !_writeOutcome(audit, PushOutcome::Verified, message, outcomePath) && !outcomePath.isEmpty()) {
+        message += tr(" The push outcome could not be recorded in %1.").arg(outcomePath);
+    }
+    emit pushFinished(completed > 0, message);
 }
 
 bool ExclusionZoneController::_readFenceItems(GeoFenceManager* fenceMgr, QList<FenceItem>& items)

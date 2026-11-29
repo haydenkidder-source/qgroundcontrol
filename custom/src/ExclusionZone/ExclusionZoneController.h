@@ -23,9 +23,11 @@ class Vehicle;
 /// vehicle, not a stale cache - before being sent: GeoFenceManager::sendToVehicle() replaces the
 /// entire fence with whatever it's given, so pushing the approved zones by themselves would
 /// silently delete the vehicle's inclusion polygon, any other zones, and its breach-return point.
-/// When new rings are present, the merged fence is written to a timestamped audit-trail JSON file (same schema
-/// GeoFenceController::save()/load() use) and re-read from that file before sending, so the
-/// on-disk record is proven to match what was actually sent rather than just what was in memory.
+/// When new rings are present, the merged fence is written under ExclusionZoneApprovals as
+/// exclusion-zone-approval-<UTC yyyyMMdd'T'HHmmsszzz'Z'>-sys<vehicle id>-<UUID>.json and re-read before sending.
+/// The approval uses the GeoFenceController save schema. When a push that wrote an approval ends,
+/// the controller attempts to write a matching -outcome.json. The operator's completion message
+/// reports any failure to write it.
 /// The push itself goes directly through the target Vehicle's own GeoFenceManager rather than a
 /// throwaway PlanMasterController/GeoFenceController: driving the latter's send would either leak
 /// the throwaway controller or risk overwriting the target vehicle's live mission (its send
@@ -93,6 +95,24 @@ private:
         Verifying
     };
 
+    // Verified means readback matched the sent fence. Unverified means sending began and the
+    // vehicle may hold the zones. Failed means the push stopped after approval and before sending.
+    enum class PushOutcome
+    {
+        Verified,
+        Unverified,
+        Failed
+    };
+
+    struct PushAudit
+    {
+        QString approvalPath;
+        int vehicleSysId = 0;
+        int alreadyInstalled = 0;
+        int repeated = 0;
+        qsizetype zonesSent = 0;
+    };
+
     struct FenceItem
     {
         int command;
@@ -116,6 +136,8 @@ private:
     void _completeVerified(const PlanMasterController::VerifiedFence& snapshot, bool noOp);
     bool _fenceMatches(GeoFenceManager* fenceMgr) const;
     void _failTransaction(const QString& reason, bool addContext = true);
+    [[nodiscard]] static bool _writeOutcome(const PushAudit& audit, PushOutcome outcome, const QString& message,
+                                            QString& outcomePath);
     void _clearTransaction();
 
     QmlObjectListModel* _stagedZones = nullptr;
@@ -132,8 +154,7 @@ private:
     QList<QPointer<StagedExclusionZone>> _approvedZones;
     QJsonArray _approvedPolygons;
     QList<QList<QGeoCoordinate>> _approvedRings;
-    int _alreadyInstalled = 0;
-    int _repeated = 0;
+    PushAudit _pushAudit;
     QTimer _transactionTimer;
     QMetaObject::Connection _targetDestroyedConnection;
     QMetaObject::Connection _transactionDestroyedConnection;

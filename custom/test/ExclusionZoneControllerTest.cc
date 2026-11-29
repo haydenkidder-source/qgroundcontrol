@@ -1,7 +1,13 @@
 #include "ExclusionZoneControllerTest.h"
 
+#include <memory>
+
+#include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
 #include <QtCore/QPoint>
 #include <QtCore/QRegularExpression>
 #include <QtTest/QSignalSpy>
@@ -10,6 +16,7 @@
 #include "ExclusionZoneController.h"
 #include "GeoFenceManager.h"
 #include "LinkManager.h"
+#include "LogManager.h"
 #include "MissionItem.h"
 #include "MissionManager.h"
 #include "MockConfiguration.h"
@@ -25,6 +32,48 @@
 #include "shapefil.h"
 
 namespace {
+
+QDir exclusionAuditDirectory()
+{
+    return QDir(SettingsManager::instance()->appSettings()->missionSavePath() +
+                QStringLiteral("/ExclusionZoneApprovals"));
+}
+
+QStringList exclusionApprovalFiles(const QDir& directory)
+{
+    auto files = directory.entryList({QStringLiteral("exclusion-zone-approval-*.json")}, QDir::Files);
+    files.removeIf([](const QString& name) { return name.endsWith(QStringLiteral("-outcome.json")); });
+    return files;
+}
+
+QString exclusionOutcomeFile(const QString& approval)
+{
+    return QFileInfo(approval).completeBaseName() + QStringLiteral("-outcome.json");
+}
+
+QByteArray readExclusionAuditFile(const QDir& directory, const QString& fileName)
+{
+    QFile file(directory.filePath(fileName));
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+}
+
+QJsonObject readExclusionOutcome(const QDir& directory, const QString& approval)
+{
+    return QJsonDocument::fromJson(readExclusionAuditFile(directory, exclusionOutcomeFile(approval))).object();
+}
+
+void compareExclusionOutcome(const QJsonObject& record, const QString& approval, quint32 vehicleSysId,
+                             const QString& outcome, const QString& message)
+{
+    QCOMPARE(record.value(QStringLiteral("version")).toInt(), 1);
+    QCOMPARE(record.value(QStringLiteral("approvalFile")).toString(), approval);
+    QCOMPARE(record.value(QStringLiteral("vehicleSysId")).toInt(), static_cast<int>(vehicleSysId));
+    QCOMPARE(record.value(QStringLiteral("outcome")).toString(), outcome);
+    QCOMPARE(record.value(QStringLiteral("message")).toString(), message);
+    const QString finishedUtc = record.value(QStringLiteral("finishedUtc")).toString();
+    const QRegularExpression timestamp(QStringLiteral(R"(^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$)"));
+    QVERIFY(timestamp.match(finishedUtc).hasMatch());
+}
 
 QString writeExclusionKml(const QString& path, bool hole)
 {
@@ -619,8 +668,7 @@ void ExclusionZoneControllerTest::_initialFenceValidation()
     ExclusionZoneController controller;
     controller.setTargetVehicle(vehicle());
     _stageZone(controller);
-    const QDir approvals(SettingsManager::instance()->appSettings()->missionSavePath() +
-                         QStringLiteral("/ExclusionZoneApprovals"));
+    const QDir approvals = exclusionAuditDirectory();
     const QStringList beforeFiles = approvals.entryList(QDir::Files);
     const int beforeWrites = mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT);
     QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
@@ -707,6 +755,8 @@ void ExclusionZoneControllerTest::_reconciliation_data()
     QTest::addColumn<QList<ExclusionWireRing>>("addedRings");
     QTest::addColumn<QString>("outcome");
     QTest::addColumn<bool>("checkReset");
+    QTest::addColumn<int>("alreadyInstalled");
+    QTest::addColumn<int>("repeated");
 
     const auto ring = decodeExclusionRing(EXCLUSION_TEST_RING);
     QVERIFY(static_cast<int>(ring.first().latitude() * 1e7) != EXCLUSION_TEST_RING.first().x());
@@ -724,21 +774,24 @@ void ExclusionZoneControllerTest::_reconciliation_data()
     }
 
     const auto row = [](const char* name, MAV_CMD installed, const QList<QList<QGeoCoordinate>>& approved,
-                        const QList<ExclusionWireRing>& added, const char* outcome = "", bool checkReset = false) {
-        QTest::newRow(name) << int(installed) << approved << added << QString::fromLatin1(outcome) << checkReset;
+                        const QList<ExclusionWireRing>& added, const char* outcome = "", bool checkReset = false,
+                        int alreadyInstalled = 0, int repeated = 0) {
+        QTest::newRow(name) << int(installed) << approved << added << QString::fromLatin1(outcome) << checkReset
+                            << alreadyInstalled << repeated;
     };
     constexpr auto EXCLUSION = MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION;
     constexpr auto INCLUSION = MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION;
     constexpr auto NO_TWIN = MAV_CMD_ENUM_END;
     constexpr auto NO_UPLOAD = " Nothing was sent because 1 approved zone(s) are already on the vehicle.";
     row("new-only", NO_TWIN, {ring}, {EXCLUSION_TEST_RING});
+    row("two-new", NO_TWIN, {ring, decodeExclusionRing(newRing)}, {EXCLUSION_TEST_RING, newRing});
     row("installed-exact", EXCLUSION, {ring}, {}, NO_UPLOAD);
     row("installed-rotated", EXCLUSION, {rotated}, {}, NO_UPLOAD);
     row("installed-reversed", EXCLUSION, {reversed}, {}, NO_UPLOAD);
     row("mixed-new-and-installed", EXCLUSION, {ring, decodeExclusionRing(newRing), rotated}, {newRing},
-        " 2 approved zone(s) were already on the vehicle and were not sent again.", true);
+        " 2 approved zone(s) were already on the vehicle and were not sent again.", true, 2);
     row("repeated-in-batch", NO_TWIN, {ring, rotatedBelowStep}, {EXCLUSION_TEST_RING},
-        " 1 repeated zone(s) in this batch were sent once.", true);
+        " 1 repeated zone(s) in this batch were sent once.", true, 0, 1);
     row("inclusion-twin", INCLUSION, {ring}, {EXCLUSION_TEST_RING});
     row("one-wire-step-off", EXCLUSION, {decodeExclusionRing(oneStep)}, {oneStep});
     row("below-wire-step", EXCLUSION, {belowStep}, {}, NO_UPLOAD);
@@ -751,6 +804,8 @@ void ExclusionZoneControllerTest::_reconciliation()
     QFETCH(QList<ExclusionWireRing>, addedRings);
     QFETCH(QString, outcome);
     QFETCH(bool, checkReset);
+    QFETCH(int, alreadyInstalled);
+    QFETCH(int, repeated);
 
     QTemporaryDir testDirectory;
     QVERIFY(testDirectory.isValid());
@@ -797,6 +852,7 @@ void ExclusionZoneControllerTest::_reconciliation()
     }
     QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
     QSignalSpy sends(fence, &GeoFenceManager::sendComplete);
+    const QDateTime startedUtc = QDateTime::currentDateTimeUtc();
     QVERIFY(controller.pushApproved());
     QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
     QVERIFY(finished.first().first().toBool());
@@ -806,8 +862,28 @@ void ExclusionZoneControllerTest::_reconciliation()
     QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), int(upload));
     QCOMPARE(mockLink()->receivedMissionRequestListCount(MAV_MISSION_TYPE_FENCE), upload ? 2 : 1);
     QCOMPARE(sends.count(), int(upload));
-    const QDir approvals(settings->missionSavePath() + QStringLiteral("/ExclusionZoneApprovals"));
-    QCOMPARE(approvals.entryList(QDir::Files).count(), int(upload));
+    QDir approvals = exclusionAuditDirectory();
+    QCOMPARE(approvals.entryList(QDir::Files).count(), upload ? 2 : 0);
+    const QStringList approvalFiles = exclusionApprovalFiles(approvals);
+    QCOMPARE(approvalFiles.count(), int(upload));
+    const QRegularExpression namePattern(QStringLiteral(R"(^exclusion-zone-approval-(\d{8}T\d{9}Z)-sys%1-)"
+                                                        R"(([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.json$)")
+                                             .arg(vehicle()->id()));
+    if (upload) {
+        const QString& approval = approvalFiles.first();
+        const auto match = namePattern.match(approval);
+        QVERIFY2(match.hasMatch(), qPrintable(approval));
+        const QString stamp = match.captured(1);
+        const QString stampFormat = QStringLiteral("yyyyMMdd'T'HHmmsszzz'Z'");
+        QVERIFY(stamp >= startedUtc.toString(stampFormat));
+        QVERIFY(stamp <= QDateTime::currentDateTimeUtc().toString(stampFormat));
+        const QJsonObject record = readExclusionOutcome(approvals, approval);
+        compareExclusionOutcome(record, approval, vehicle()->id(), QStringLiteral("verified"),
+                                finished.first().at(1).toString());
+        QCOMPARE(record.value(QStringLiteral("alreadyInstalled")).toInt(-1), alreadyInstalled);
+        QCOMPARE(record.value(QStringLiteral("repeated")).toInt(-1), repeated);
+        QCOMPARE(record.value(QStringLiteral("zonesSent")).toInt(-1), addedRings.count());
+    }
     QCOMPARE(controller.stagedZones()->count(), 0);
     QCOMPARE(controller.approvedCount(), 0);
     QVERIFY(!fence->exclusiveBusy());
@@ -853,6 +929,10 @@ void ExclusionZoneControllerTest::_reconciliation()
                  outcome);
 
     if (checkReset) {
+        QCOMPARE(approvalFiles.count(), 1);
+        const QString& firstApproval = approvalFiles.first();
+        const QByteArray originalApproval = readExclusionAuditFile(approvals, firstApproval);
+        QVERIFY(!originalApproval.isEmpty());
         const QList<QGeoCoordinate> freshRing{QGeoCoordinate(47.1, 8.1), QGeoCoordinate(47.2, 8.1),
                                               QGeoCoordinate(47.2, 8.2)};
         _stageZone(controller, freshRing);
@@ -864,11 +944,30 @@ void ExclusionZoneControllerTest::_reconciliation()
                  QStringLiteral("The vehicle fence was verified. 1 shape(s) were added to the Plan."
                                 " The updated Plan has unsaved changes."));
         QCOMPARE(controller.stagedZones()->count(), 0);
+        approvals.refresh();
+        QCOMPARE(approvals.entryList(QDir::Files).count(), 4);
+        auto secondApprovalFiles = exclusionApprovalFiles(approvals);
+        QVERIFY(secondApprovalFiles.removeOne(firstApproval));
+        QCOMPARE(secondApprovalFiles.count(), 1);
+        QCOMPARE(readExclusionAuditFile(approvals, firstApproval), originalApproval);
+        const QString& secondApproval = secondApprovalFiles.first();
+        const auto secondMatch = namePattern.match(secondApproval);
+        QVERIFY2(secondMatch.hasMatch(), qPrintable(secondApproval));
+        QVERIFY(secondMatch.captured(2) != namePattern.match(firstApproval).captured(2));
+        const QJsonObject record = readExclusionOutcome(approvals, secondApproval);
+        compareExclusionOutcome(record, secondApproval, vehicle()->id(), QStringLiteral("verified"),
+                                finished.last().at(1).toString());
+        QCOMPARE(record.value(QStringLiteral("alreadyInstalled")).toInt(-1), 0);
+        QCOMPARE(record.value(QStringLiteral("repeated")).toInt(-1), 0);
+        QCOMPARE(record.value(QStringLiteral("zonesSent")).toInt(-1), 1);
     }
 }
 
 void ExclusionZoneControllerTest::_retryAfterUnverifiedPush()
 {
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
     _connectMockLink(MAV_AUTOPILOT_PX4);
     QVERIFY(vehicle());
     QVERIFY(mockLink());
@@ -896,6 +995,16 @@ void ExclusionZoneControllerTest::_retryAfterUnverifiedPush()
     QVERIFY(!QTest::currentTestFailed());
     QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), 1);
     QCOMPARE(mockLink()->receivedMissionRequestListCount(MAV_MISSION_TYPE_FENCE), 1);
+    QDir approvals = exclusionAuditDirectory();
+    const QStringList files = approvals.entryList(QDir::Files);
+    QCOMPARE(files.count(), 2);
+    const QStringList approvalFiles = exclusionApprovalFiles(approvals);
+    QCOMPARE(approvalFiles.count(), 1);
+    const QString& approval = approvalFiles.first();
+    const QJsonObject record = readExclusionOutcome(approvals, approval);
+    compareExclusionOutcome(record, approval, vehicle()->id(), QStringLiteral("unverified"),
+                            finished.first().at(1).toString());
+    QCOMPARE(record.value(QStringLiteral("zonesSent")).toInt(-1), 1);
 
     mockLink()->setMissionItemFailureMode(MockLinkMissionItemHandler::FailNone, MAV_MISSION_ERROR);
     QVERIFY(controller.pushApproved());
@@ -910,6 +1019,236 @@ void ExclusionZoneControllerTest::_retryAfterUnverifiedPush()
     QCOMPARE(mockLink()->receivedMissionRequestListCount(MAV_MISSION_TYPE_FENCE), 2);
     QCOMPARE(controller.stagedZones()->count(), 0);
     QCOMPARE(controller.approvedCount(), 0);
+    approvals.refresh();
+    QCOMPARE(approvals.entryList(QDir::Files), files);
+    QCOMPARE(readExclusionOutcome(approvals, approval), record);
+}
+
+void ExclusionZoneControllerTest::_approvalCreationFailure_data()
+{
+    QTest::addColumn<bool>("emptySavePath");
+    QTest::newRow("blocked-approval-directory") << false;
+    QTest::newRow("empty-mission-save-path") << true;
+}
+
+void ExclusionZoneControllerTest::_approvalCreationFailure()
+{
+    QFETCH(bool, emptySavePath);
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    auto* appSettings = SettingsManager::instance()->appSettings();
+    appSettings->savePath()->setRawValue(testDirectory.path());
+    const QDir approvals = exclusionAuditDirectory();
+    QFile obstruction(approvals.path());
+    if (!emptySavePath) {
+        QVERIFY(obstruction.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        obstruction.close();
+    }
+
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    QVERIFY(vehicle());
+    QVERIFY(mockLink());
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
+    auto* fence = vehicle()->geoFenceManager();
+    QVERIFY(fence);
+    _seedFence(false);
+    QVERIFY(!QTest::currentTestFailed());
+    const auto seededItems = mockLink()->fenceItems();
+
+    ExclusionZoneController controller;
+    controller.setTargetVehicle(vehicle());
+    _stageZone(controller);
+    QVERIFY(!QTest::currentTestFailed());
+    QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
+
+    const QDir rootApprovals(QStringLiteral("/ExclusionZoneApprovals"));
+    const auto entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
+    const bool rootApprovalsExisted = emptySavePath && rootApprovals.exists();
+    const QStringList rootApprovalEntries = rootApprovalsExisted ? rootApprovals.entryList(entries) : QStringList{};
+    if (emptySavePath) {
+        appSettings->savePath()->setRawValue(QString{});
+        QVERIFY(appSettings->missionSavePath().isEmpty());
+    } else {
+        expectLogMessage("Custom.ExclusionZone", QtWarningMsg,
+                         QRegularExpression(QStringLiteral("^Could not create exclusion-zone audit file:")));
+    }
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
+    QVERIFY(!finished.first().first().toBool());
+    const QString message = finished.first().at(1).toString();
+    if (emptySavePath) {
+        QCOMPARE(message, QStringLiteral("No mission save folder is available, so the audit record could not be "
+                                         "written and no zones were sent."));
+        QVERIFY(!QFileInfo::exists(approvals.path()));
+        rootApprovals.refresh();
+        QCOMPARE(rootApprovals.exists(), rootApprovalsExisted);
+        QCOMPARE(rootApprovals.entryList(entries), rootApprovalEntries);
+    } else {
+        verifyExpectedLogMessage();
+        const QString prefix = QStringLiteral("The audit record could not be written to ");
+        const QString suffix = QStringLiteral(", so no zones were sent.");
+        QVERIFY(message.startsWith(prefix + approvals.filePath(QStringLiteral("exclusion-zone-approval-"))));
+        QVERIFY(message.endsWith(QStringLiteral(".json") + suffix));
+        const QString failedPath = message.sliced(prefix.size(), message.size() - prefix.size() - suffix.size());
+        const QString failedFile = QFileInfo(failedPath).fileName();
+        QVERIFY(failedFile.contains(QStringLiteral("-sys%1-").arg(vehicle()->id())));
+        QVERIFY(!QFileInfo::exists(failedPath));
+        QVERIFY(!QFileInfo::exists(approvals.filePath(exclusionOutcomeFile(failedFile))));
+    }
+    auto warnings = LogManager::capturedMessages(QStringLiteral("Custom.ExclusionZone"));
+    warnings.removeIf([](const LogEntry& entry) { return entry.level != LogEntry::Warning; });
+    // A fallthrough to readback or an outcome write would warn again.
+    QCOMPARE(warnings.count(), emptySavePath ? 0 : 1);
+
+    QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), 0);
+    compareExclusionFenceItems(mockLink()->fenceItems(), seededItems);
+    QVERIFY(!QTest::currentTestFailed());
+    QVERIFY(!fence->exclusiveBusy());
+    QVERIFY(!fence->inProgress());
+
+    if (emptySavePath) {
+        appSettings->savePath()->setRawValue(testDirectory.path());
+    } else {
+        QVERIFY(obstruction.remove());
+    }
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, TestTimeout::longMs());
+    QVERIFY(finished.last().first().toBool());
+
+    const QDir retryApprovals = exclusionAuditDirectory();
+    QCOMPARE(retryApprovals.entryList(QDir::Files).count(), 2);
+    const QStringList approvalFiles = exclusionApprovalFiles(retryApprovals);
+    QCOMPARE(approvalFiles.count(), 1);
+    const QJsonObject record = readExclusionOutcome(retryApprovals, approvalFiles.first());
+    QCOMPARE(record.value(QStringLiteral("outcome")).toString(), QStringLiteral("verified"));
+}
+
+void ExclusionZoneControllerTest::_uploadRejectedAuditOutcome()
+{
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    QVERIFY(vehicle());
+    QVERIFY(mockLink());
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
+    mockLink()->setMissionItemFailureMode(MockLinkMissionItemHandler::FailWriteRequest0ErrorAck, MAV_MISSION_ERROR);
+    _expectFenceError(PlanManager::VehicleAckError, QStringLiteral("Unspecified error."));
+
+    ExclusionZoneController controller;
+    controller.setTargetVehicle(vehicle());
+    _stageZone(controller);
+    QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
+    verifyExpectedLogMessage();
+    verifyExpectedLogMessage();
+    QVERIFY(!finished.first().first().toBool());
+
+    const QDir approvals = exclusionAuditDirectory();
+    QCOMPARE(approvals.entryList(QDir::Files).count(), 2);
+    const QStringList approvalFiles = exclusionApprovalFiles(approvals);
+    QCOMPARE(approvalFiles.count(), 1);
+    const QString& approval = approvalFiles.first();
+    const QJsonObject record = readExclusionOutcome(approvals, approval);
+    compareExclusionOutcome(record, approval, vehicle()->id(), QStringLiteral("unverified"),
+                            finished.first().at(1).toString());
+}
+
+void ExclusionZoneControllerTest::_destroyedDuringUploadAuditOutcome()
+{
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    QVERIFY(vehicle());
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
+    auto* fence = vehicle()->geoFenceManager();
+    QVERIFY(fence);
+
+    auto controller = std::make_unique<ExclusionZoneController>();
+    controller->setTargetVehicle(vehicle());
+    _stageZone(*controller);
+    QSignalSpy finished(controller.get(), &ExclusionZoneController::pushFinished);
+    QSignalSpy sends(fence, &GeoFenceManager::sendComplete);
+    // Run before the controller's handler queues verification.
+    connect(fence, &GeoFenceManager::sendComplete, controller.get(), [&controller]() { controller.reset(); });
+    QVERIFY(controller->pushApproved());
+    QTRY_VERIFY_WITH_TIMEOUT(!controller, TestTimeout::longMs());
+    QCOMPARE(sends.count(), 1);
+    QVERIFY(!sends.first().first().toBool());
+    QCOMPARE(finished.count(), 0);
+    QVERIFY(!fence->exclusiveBusy());
+
+    const QDir approvals = exclusionAuditDirectory();
+    QCOMPARE(approvals.entryList(QDir::Files).count(), 2);
+    const QStringList approvalFiles = exclusionApprovalFiles(approvals);
+    QCOMPARE(approvalFiles.count(), 1);
+    const QString& approval = approvalFiles.first();
+    const QJsonObject record = readExclusionOutcome(approvals, approval);
+    compareExclusionOutcome(record, approval, vehicle()->id(), QStringLiteral("unverified"),
+                            QStringLiteral("The fence operation was interrupted."));
+}
+
+void ExclusionZoneControllerTest::_existingOutcomePreserved_data()
+{
+    QTest::addColumn<bool>("verified");
+    QTest::newRow("verified") << true;
+    QTest::newRow("unverified") << false;
+}
+
+void ExclusionZoneControllerTest::_existingOutcomePreserved()
+{
+    QFETCH(bool, verified);
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
+    _connectMockLink(MAV_AUTOPILOT_PX4);
+    QVERIFY(vehicle());
+    QVERIFY(mockLink());
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->initialPlanRequestComplete(), TestTimeout::longMs());
+    auto* fence = vehicle()->geoFenceManager();
+    QVERIFY(fence);
+
+    ExclusionZoneController controller;
+    controller.setTargetVehicle(vehicle());
+    _stageZone(controller);
+    const QByteArray existingOutcome = "{}\n";
+    QString outcomeFile;
+    connect(fence, &GeoFenceManager::sendComplete, &controller, [&](bool error) {
+        QVERIFY(!error);
+        const QDir approvals = exclusionAuditDirectory();
+        QCOMPARE(approvals.entryList(QDir::Files).count(), 1);
+        const QStringList approvalFiles = exclusionApprovalFiles(approvals);
+        QCOMPARE(approvalFiles.count(), 1);
+        outcomeFile = exclusionOutcomeFile(approvalFiles.first());
+        QFile file(approvals.filePath(outcomeFile));
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(file.write(existingOutcome), existingOutcome.size());
+        if (!verified) {
+            mockLink()->setFenceItems({});
+        }
+    });
+    expectLogMessage("Custom.ExclusionZone", QtWarningMsg,
+                     QRegularExpression(QStringLiteral("^Could not create exclusion-zone audit file:")));
+    QSignalSpy finished(&controller, &ExclusionZoneController::pushFinished);
+    QVERIFY(controller.pushApproved());
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, TestTimeout::longMs());
+    verifyExpectedLogMessage();
+    QCOMPARE(finished.first().first().toBool(), verified);
+    QVERIFY(!outcomeFile.isEmpty());
+    const QDir approvals = exclusionAuditDirectory();
+    QCOMPARE(approvals.entryList(QDir::Files).count(), 2);
+    QCOMPARE(readExclusionAuditFile(approvals, outcomeFile), existingOutcome);
+    const QString completion = verified ? QStringLiteral("The vehicle fence was verified.")
+                                        : QStringLiteral(
+                                              "The fence read back from the vehicle does not match the "
+                                              "fence sent. The zones may be on the vehicle, but "
+                                              "installation could not be verified. Read the fence back in "
+                                              "Plan view before relying on it.");
+    const QString outcomeNotice =
+        QStringLiteral(" The push outcome could not be recorded in %1.").arg(approvals.filePath(outcomeFile));
+    QCOMPARE(finished.first().at(1).toString(), completion + outcomeNotice);
 }
 
 void ExclusionZoneControllerTest::_pushVerification_data()
@@ -957,6 +1296,9 @@ void ExclusionZoneControllerTest::_pushVerification()
     if (firmware == MAV_AUTOPILOT_ARDUPILOTMEGA && !apmFirmwareSupported()) {
         QSKIP("ArduPilot support not registered in this build");
     }
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
     _connectMockLink(static_cast<MAV_AUTOPILOT>(firmware));
     QVERIFY(vehicle());
     QVERIFY(mockLink());
@@ -968,6 +1310,7 @@ void ExclusionZoneControllerTest::_pushVerification()
     }
     Vehicle* const original = vehicle();
     QVERIFY(original);
+    const quint32 vehicleSysId = original->id();
     GeoFenceManager* const fence = original->geoFenceManager();
     QVERIFY(fence);
     QPointer<GeoFenceManager> guardedFence(fence);
@@ -1123,6 +1466,7 @@ void ExclusionZoneControllerTest::_pushVerification()
                 ++rejectedPushes;
                 QCOMPARE(finished.count(), 1);
                 QVERIFY(!finished.first().first().toBool());
+                QCOMPARE(exclusionAuditDirectory().entryList(QDir::Files).count(), 1);
             } else if (scenario == QStringLiteral("superseded")) {
                 emit fence->sendComplete(false);
             }
@@ -1145,6 +1489,14 @@ void ExclusionZoneControllerTest::_pushVerification()
     QCOMPARE(finished.count(), 1 + rejectedPushes);
     QCOMPARE(finished.last().at(0).toBool(), success);
     QVERIFY(!finished.last().at(1).toString().isEmpty());
+    const QDir approvals = exclusionAuditDirectory();
+    QCOMPARE(approvals.entryList(QDir::Files).count(), 2);
+    const QStringList approvalFiles = exclusionApprovalFiles(approvals);
+    QCOMPARE(approvalFiles.count(), 1);
+    const QString outcome = success ? QStringLiteral("verified") : QStringLiteral("unverified");
+    const QString& approval = approvalFiles.first();
+    const QJsonObject record = readExclusionOutcome(approvals, approval);
+    compareExclusionOutcome(record, approval, vehicleSysId, outcome, finished.last().at(1).toString());
     QVERIFY(uploadComplete);
     QVERIFY(verificationStarted);
     QCOMPARE(approved.count(), int(success));
@@ -1341,6 +1693,9 @@ void ExclusionZoneControllerTest::_stagedZoneLifetime()
     QFETCH(bool, duringLoading);
     QFETCH(bool, removeAll);
     QFETCH(bool, mismatch);
+    QTemporaryDir testDirectory;
+    QVERIFY(testDirectory.isValid());
+    SettingsManager::instance()->appSettings()->savePath()->setRawValue(testDirectory.path());
     _connectMockLink(MAV_AUTOPILOT_PX4);
     QVERIFY(vehicle());
     QVERIFY(mockLink());
@@ -1401,6 +1756,7 @@ void ExclusionZoneControllerTest::_stagedZoneLifetime()
         QVERIFY(message.contains(QStringLiteral("staged zones changed")));
         QVERIFY(message.contains(QStringLiteral("No zones were sent")));
         QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_MISSION_COUNT), 0);
+        QVERIFY(exclusionAuditDirectory().entryList(QDir::Files).isEmpty());
     } else if (mismatch) {
         QVERIFY(message.contains(QStringLiteral("does not match")));
         QVERIFY(message.contains(QStringLiteral("staged zones were removed")));
@@ -1408,6 +1764,16 @@ void ExclusionZoneControllerTest::_stagedZoneLifetime()
         QVERIFY(message.contains(QStringLiteral("vehicle fence was verified")));
         QVERIFY(message.contains(QStringLiteral("%1 surviving staged zones").arg(success ? 1 : 0)));
         QVERIFY(message.contains(QStringLiteral("%1 approved staged zones were removed").arg(removeAll ? 2 : 1)));
+    }
+    if (!duringLoading) {
+        const QDir approvals = exclusionAuditDirectory();
+        QCOMPARE(approvals.entryList(QDir::Files).count(), 2);
+        const QStringList approvalFiles = exclusionApprovalFiles(approvals);
+        QCOMPARE(approvalFiles.count(), 1);
+        const QString& approval = approvalFiles.first();
+        const QJsonObject record = readExclusionOutcome(approvals, approval);
+        compareExclusionOutcome(record, approval, vehicle()->id(),
+                                mismatch ? QStringLiteral("unverified") : QStringLiteral("verified"), message);
     }
     QTRY_VERIFY_WITH_TIMEOUT(!fence->inProgress(), TestTimeout::mediumMs());
     QCOMPARE(finished.count(), 1);
