@@ -1,13 +1,17 @@
-#include "QmlObjectListModel.h"
 #include "VehicleLinkManagerTest.h"
 
+#include <QtCore/QByteArray>
 #include <QtCore/QRegularExpression>
+#include <QtCore/QTimer>
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
 #include "LinkManager.h"
+#include "MAVLinkLib.h"
+#include "MAVLinkProtocol.h"
 #include "MultiSignalSpy.h"
 #include "MultiVehicleManager.h"
+#include "QmlObjectListModel.h"
 #include "UnitTest.h"
 #include "Vehicle.h"
 #include "VehicleLinkManager.h"
@@ -281,6 +285,149 @@ void VehicleLinkManagerTest::_multiLinkTotalCommLossRecoveryTest()
     QCOMPARE(rgStatus.count(QString()), 1);
 }
 
+void VehicleLinkManagerTest::_linkLiveness_data()
+{
+    QTest::addColumn<bool>("fromSystemZero");
+    QTest::addColumn<int>("componentId");
+    QTest::addColumn<bool>("radioStatus");
+    QTest::addColumn<bool>("keepsLinkAlive");
+
+    QTest::newRow("other-component") << false << int(MAV_COMP_ID_ONBOARD_COMPUTER) << false << false;
+    QTest::newRow("system-zero") << true << int(MAV_COMP_ID_AUTOPILOT1) << false << false;
+    QTest::newRow("autopilot-telemetry") << false << int(MAV_COMP_ID_AUTOPILOT1) << false << true;
+    QTest::newRow("radio-status") << false << int(MAV_COMP_ID_AUTOPILOT1) << true << false;
+}
+
+void VehicleLinkManagerTest::_linkLiveness()
+{
+    QFETCH(bool, fromSystemZero);
+    QFETCH(int, componentId);
+    QFETCH(bool, radioStatus);
+    QFETCH(bool, keepsLinkAlive);
+
+    ignoreLogMessage("API.QGCApplication.AppMessage", QtDebugMsg,
+                     QRegularExpression("Switching communication to secondary link"));
+
+    SharedLinkConfigurationPtr primaryConfig;
+    SharedLinkInterfacePtr primaryLink;
+    _startMockLink(1, false /*highLatency*/, false /*incrementVehicleId*/, primaryConfig, primaryLink);
+    MockLink* const primaryMock = qobject_cast<MockLink*>(primaryLink.get());
+    QVERIFY(primaryMock);
+
+    Vehicle* const vehicle = waitForVehicleConnect(TestTimeout::shortMs());
+    QVERIFY(vehicle);
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle->isInitialConnectComplete(), TestTimeout::mediumMs());
+    VehicleLinkManager* const manager = vehicle->vehicleLinkManager();
+    QCOMPARE(manager->primaryLink().lock().get(), primaryLink.get());
+
+    SharedLinkConfigurationPtr secondaryConfig;
+    SharedLinkInterfacePtr secondaryLink;
+    _startMockLink(2, false /*highLatency*/, false /*incrementVehicleId*/, secondaryConfig, secondaryLink);
+    QVERIFY(secondaryLink);
+    QTRY_VERIFY_WITH_TIMEOUT(manager->containsLink(secondaryLink.get()), TestTimeout::shortMs());
+
+    QCOMPARE(manager->linkNames(), (QStringList{primaryConfig->name(), secondaryConfig->name()}));
+    QCOMPARE(manager->linkStatuses(), (QStringList{QString(), QString()}));
+    QSignalSpy linkStatusesChanged(manager, &VehicleLinkManager::linkStatusesChanged);
+    QSignalSpy communicationLostChanged(manager, &VehicleLinkManager::communicationLostChanged);
+
+    primaryMock->setCommLost(true);
+    const quint32 systemId = fromSystemZero ? 0 : vehicle->id();
+    mavlink_status_t packStatus{};
+    const auto injectTraffic = [&] {
+        mavlink_message_t message{};
+        if (radioStatus) {
+            (void) mavlink_msg_radio_status_pack_status(systemId, componentId, &packStatus, &message, 100, 100, 50, 10,
+                                                        10, 0, 0);
+        } else {
+            (void) mavlink_msg_vibration_pack_status(systemId, componentId, &packStatus, &message, 0, 1.0f, 1.0f, 1.0f,
+                                                     0, 0, 0);
+        }
+        _receiveMessage(primaryLink.get(), message);
+    };
+
+    const uint received = vehicle->messagesReceived();
+    injectTraffic();
+    QCOMPARE(vehicle->messagesReceived(), received + 1);
+
+    QTimer chatterTimer;
+    connect(&chatterTimer, &QTimer::timeout, this, injectTraffic);
+    chatterTimer.start(VehicleLinkManager::kTestCommLostCheckTimeoutMs / 2);
+
+    if (keepsLinkAlive) {
+        QVERIFY_NO_SIGNAL_WAIT(linkStatusesChanged, VehicleLinkManager::kTestCommLostDetectionTimeoutMs);
+        QCOMPARE(manager->primaryLink().lock().get(), primaryLink.get());
+        QCOMPARE(manager->linkStatuses(), (QStringList{QString(), QString()}));
+    } else {
+        QTRY_COMPARE_WITH_TIMEOUT(manager->primaryLink().lock().get(), secondaryLink.get(),
+                                  VehicleLinkManager::kTestCommLostDetectionTimeoutMs);
+        QVERIFY(!manager->linkStatuses().at(0).isEmpty());
+        QVERIFY(manager->linkStatuses().at(1).isEmpty());
+        QCOMPARE(linkStatusesChanged.count(), 1);
+
+        injectTraffic();
+        QVERIFY(!manager->linkStatuses().at(0).isEmpty());
+        QCOMPARE(linkStatusesChanged.count(), 1);
+    }
+
+    QVERIFY(!manager->communicationLost());
+    QCOMPARE(communicationLostChanged.count(), 0);
+}
+
+void VehicleLinkManagerTest::_linkAttachment_data()
+{
+    QTest::addColumn<bool>("fromSystemZero");
+    QTest::newRow("other-component") << false;
+    QTest::newRow("system-zero") << true;
+}
+
+void VehicleLinkManagerTest::_linkAttachment()
+{
+    QFETCH(bool, fromSystemZero);
+
+    SharedLinkConfigurationPtr primaryConfig;
+    SharedLinkInterfacePtr primaryLink;
+    _startMockLink(1, false /*highLatency*/, false /*incrementVehicleId*/, primaryConfig, primaryLink);
+    QVERIFY(primaryLink);
+    Vehicle* const vehicle = waitForVehicleConnect(TestTimeout::shortMs());
+    QVERIFY(vehicle);
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle->isInitialConnectComplete(), TestTimeout::mediumMs());
+    VehicleLinkManager* const manager = vehicle->vehicleLinkManager();
+    QVERIFY(manager->containsLink(primaryLink.get()));
+
+    SharedLinkConfigurationPtr secondaryConfig;
+    SharedLinkInterfacePtr secondaryLink;
+    _startMockLink(2, false /*highLatency*/, false /*incrementVehicleId*/, secondaryConfig, secondaryLink,
+                   true /*startWithCommLost*/);
+    QVERIFY(secondaryLink);
+    QVERIFY(!manager->containsLink(secondaryLink.get()));
+    QSignalSpy linkNamesChanged(manager, &VehicleLinkManager::linkNamesChanged);
+
+    // Let the chatter seed the packet-loss component ID to exercise the separate autopilot identity.
+    vehicle->resetCounters();
+    mavlink_status_t packStatus{};
+    mavlink_message_t message{};
+    if (fromSystemZero) {
+        (void) mavlink_msg_heartbeat_pack_status(0, MAV_COMP_ID_AUTOPILOT1, &packStatus, &message, MAV_TYPE_QUADROTOR,
+                                                 MAV_AUTOPILOT_PX4, 0, 0, MAV_STATE_STANDBY);
+    } else {
+        (void) mavlink_msg_heartbeat_pack_status(vehicle->id(), MAV_COMP_ID_ONBOARD_COMPUTER, &packStatus, &message,
+                                                 MAV_TYPE_ONBOARD_CONTROLLER, MAV_AUTOPILOT_INVALID, 0, 0,
+                                                 MAV_STATE_ACTIVE);
+    }
+    _receiveMessage(secondaryLink.get(), message);
+    QCOMPARE(vehicle->messagesReceived(), 1U);
+    QVERIFY(!manager->containsLink(secondaryLink.get()));
+    QCOMPARE(linkNamesChanged.count(), 0);
+
+    (void) mavlink_msg_heartbeat_pack_status(vehicle->id(), MAV_COMP_ID_AUTOPILOT1, &packStatus, &message,
+                                             MAV_TYPE_QUADROTOR, MAV_AUTOPILOT_PX4, 0, 0, MAV_STATE_STANDBY);
+    _receiveMessage(secondaryLink.get(), message);
+    QVERIFY(manager->containsLink(secondaryLink.get()));
+    QCOMPARE(linkNamesChanged.count(), 1);
+    QCOMPARE(MultiVehicleManager::instance()->vehicles()->count(), 1);
+}
+
 void VehicleLinkManagerTest::_connectionRemovedTest()
 {
     // Connection removal makes MavCommandQueue give up pending commands, same as the comm-loss tests.
@@ -386,17 +533,26 @@ void VehicleLinkManagerTest::_highLatencyLinkTest()
 }
 
 void VehicleLinkManagerTest::_startMockLink(int mockIndex, bool highLatency, bool incrementVehicleId,
-                                            SharedLinkConfigurationPtr& mockConfig, SharedLinkInterfacePtr& mockLink)
+                                            SharedLinkConfigurationPtr& mockConfig, SharedLinkInterfacePtr& mockLink,
+                                            bool startWithCommLost)
 {
     MockConfiguration* const pMockConfig = new MockConfiguration(QStringLiteral("Mock %1").arg(mockIndex));
     mockConfig = SharedLinkConfigurationPtr(pMockConfig);
     pMockConfig->setDynamic(true);
     pMockConfig->setHighLatency(highLatency);
     pMockConfig->setIncrementVehicleId(incrementVehicleId);
+    pMockConfig->setStartWithCommLost(startWithCommLost);
     QVERIFY(linkManager()->createConnectedLink(mockConfig));
     QVERIFY(mockConfig->link());
     mockLink = linkManager()->sharedLinkInterfacePointerForLink(mockConfig->link());
     QVERIFY(mockLink);
+}
+
+void VehicleLinkManagerTest::_receiveMessage(LinkInterface* link, const mavlink_message_t& message)
+{
+    uint8_t buffer[MAVLINK_MAX_PACKET_LEN]{};
+    const int length = mavlink_msg_to_send_buffer(buffer, &message);
+    MAVLinkProtocol::instance()->receiveBytes(link, QByteArray(reinterpret_cast<const char*>(buffer), length));
 }
 
 UT_REGISTER_TEST(VehicleLinkManagerTest, TestLabel::Integration, TestLabel::Vehicle)

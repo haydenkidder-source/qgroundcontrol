@@ -652,7 +652,8 @@ void COPSerialNoticesUITest::_serialVehicleLoss()
     _links.append(serial);
     LinkManagerTest::reportSerialConnected(serial.get());
     mavlink_message_t heartbeat{};
-    heartbeat.msgid = MAVLINK_MSG_ID_HEARTBEAT;
+    (void) mavlink_msg_heartbeat_pack(vehicle->id(), vehicle->defaultComponentId(), &heartbeat, vehicle->vehicleType(),
+                                      vehicle->firmwareType(), 0, 0, MAV_STATE_STANDBY);
     // Deliver loss after the S2 observer, before VehicleLinkManager removes its final transport.
     connect(serial.get(), &LinkInterface::disconnected, vehicleLinks,
             [vehicleLinks] { emit vehicleLinks->communicationLostChanged(true); });

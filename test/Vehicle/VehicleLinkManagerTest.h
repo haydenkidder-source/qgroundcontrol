@@ -14,12 +14,18 @@ private slots:
     void _simpleCommLossTest();
     void _multiLinkSingleVehicleTest();
     void _multiLinkTotalCommLossRecoveryTest();
+    void _linkLiveness_data();
+    void _linkLiveness();
+    void _linkAttachment_data();
+    void _linkAttachment();
     void _connectionRemovedTest();
     void _highLatencyLinkTest();
 
 private:
     void _startMockLink(int mockIndex, bool highLatency, bool incrementVehicleId,
-                        SharedLinkConfigurationPtr& sharedConfig, SharedLinkInterfacePtr& mockLink);
+                        SharedLinkConfigurationPtr& sharedConfig, SharedLinkInterfacePtr& mockLink,
+                        bool startWithCommLost = false);
+    static void _receiveMessage(LinkInterface* link, const mavlink_message_t& message);
 
     static constexpr const char* _primaryLinkChangedSignalName = "primaryLinkChanged";
     static constexpr const char* _allLinksRemovedSignalName = "allLinksRemoved";

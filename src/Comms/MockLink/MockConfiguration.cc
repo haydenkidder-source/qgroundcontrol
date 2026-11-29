@@ -24,6 +24,7 @@ MockConfiguration::MockConfiguration(const MockConfiguration* copy, QObject* par
     , _startArmed(copy->startArmed())
     , _preloadMission(copy->preloadMission())
     , _systemId(copy->systemId())
+    , _startWithCommLost(copy->startWithCommLost())
     , _stayMavlinkV1(copy->stayMavlinkV1())
     , _sendRadioStatus(copy->sendRadioStatus())
     , _companionParams(copy->companionParams())
@@ -97,6 +98,7 @@ void MockConfiguration::copyFrom(const LinkConfiguration *source)
     setStartArmed(mockLinkSource->startArmed());
     setPreloadMission(mockLinkSource->preloadMission());
     setSystemId(mockLinkSource->systemId());
+    setStartWithCommLost(mockLinkSource->startWithCommLost());
     setStayMavlinkV1(mockLinkSource->stayMavlinkV1());
     setSendRadioStatus(mockLinkSource->sendRadioStatus());
     setCompanionParams(mockLinkSource->companionParams());

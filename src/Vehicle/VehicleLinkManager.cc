@@ -39,6 +39,11 @@ void VehicleLinkManager::mavlinkMessageReceived(LinkInterface *link, const mavli
         return;
     }
 
+    // Only traffic from this vehicle's autopilot can establish or refresh a link.
+    if (message.sysid != _vehicle->id() || message.compid != _vehicle->defaultComponentId()) {
+        return;
+    }
+
     const int linkIndex = _containsLinkIndex(link);
     if (linkIndex == -1) {
         _addLink(link);

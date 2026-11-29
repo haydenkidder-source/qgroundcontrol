@@ -211,6 +211,7 @@ MockLink::MockLink(SharedLinkConfigurationPtr& config, QObject* parent)
     , _mockLinkPX4Calibration(new MockLinkPX4Calibration(this))
     , _mockLinkFTP(new MockLinkFTP(_vehicleSystemId, _vehicleComponentId, this))
     , _requestedVideoStreamType(_mockConfig->videoStreamTypeEnum())
+    , _commLost(_mockConfig->startWithCommLost())
 {
     qCDebug(MockLinkLog) << this;
 
