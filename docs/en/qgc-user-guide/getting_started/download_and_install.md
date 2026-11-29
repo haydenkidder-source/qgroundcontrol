@@ -31,6 +31,18 @@ Use the first shortcut unless you experience startup or video rendering issues.
 For more information see [Troubleshooting QGC Setup > Windows: UI Rendering/Video Driver Issues](../troubleshooting/qgc_setup.md#opengl_troubleshooting).
 :::
 
+### Uninstall on Windows
+
+The Windows uninstaller keeps your settings, plans, and caches by default.
+To remove this installation's settings, select **Remove my settings** on the uninstall confirmation page. The checkbox starts unchecked.
+
+For a silent uninstall that removes settings, pass `/S -DELETE_DATA=1` to the uninstaller in the installation folder.
+For Custom-QGroundControl, run `Custom-QGroundControl-Uninstall.exe /S -DELETE_DATA=1`.
+A silent uninstall with `/S` alone keeps your settings.
+
+The opt-in removes only the installed build's settings file from the current user's `%APPDATA%\QGroundControl` folder.
+Custom-QGroundControl uses `Custom-QGroundControl.ini` for stable builds and `Custom-QGroundControl Daily.ini` for daily builds.
+
 ## Mac OS {#macOS}
 
 Supported versions: macOS 14.4 (Sonoma) or later:
