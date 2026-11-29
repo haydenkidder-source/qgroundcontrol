@@ -58,7 +58,8 @@ AnalyzePage {
     Connections {
         target: _controller
         function onPushFinished(success, message) {
-            exclusionZoneReviewPage._pushResult = success ? qsTr("Push succeeded.") : qsTr("Push failed: %1").arg(message)
+            exclusionZoneReviewPage._pushResult = success ? qsTr("Push succeeded.") + "\n" + message
+                                                           : qsTr("Push failed: %1").arg(message)
         }
     }
 
@@ -160,6 +161,7 @@ AnalyzePage {
             }
 
             QGCLabel {
+                objectName: "pushResultLabel"
                 text:       exclusionZoneReviewPage._pushResult
                 visible:    text.length > 0
                 wrapMode:   Text.WordWrap

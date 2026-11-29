@@ -10,6 +10,15 @@
 
 UT_REGISTER_TEST(ExclusionZoneReviewPageUITest, TestLabel::Integration)
 
+void ExclusionZoneReviewPageUITest::_openReviewPage()
+{
+    startUI();
+    QVERIFY(!QTest::currentTestFailed());
+    QVERIFY(clickToolSelectDropdownButton(QStringLiteral("toolbar_viewAnalyze")));
+    QVERIFY(clickButton(QStringLiteral("analyzeButton_Exclusion Zones")));
+    QVERIFY(findVisibleItem(_rootItem, QStringLiteral("importZonesButton"), TestTimeout::mediumMs()));
+}
+
 void ExclusionZoneReviewPageUITest::_importMessages()
 {
     QTemporaryDir directory;
@@ -24,11 +33,8 @@ void ExclusionZoneReviewPageUITest::_importMessages()
     QCOMPARE(file.write(content), content.size());
     file.close();
 
-    startUI();
+    _openReviewPage();
     QVERIFY(!QTest::currentTestFailed());
-    QVERIFY(clickToolSelectDropdownButton(QStringLiteral("toolbar_viewAnalyze")));
-    QVERIFY(clickButton(QStringLiteral("analyzeButton_Exclusion Zones")));
-    QVERIFY(findVisibleItem(_rootItem, QStringLiteral("importZonesButton"), TestTimeout::mediumMs()));
     auto* controller = _engine->singletonInstance<ExclusionZoneController*>("QGC", "ExclusionZoneController");
     QVERIFY(controller);
     QVERIFY(!findVisibleItem(_rootItem, QStringLiteral("importErrorLabel"), 0));
@@ -50,4 +56,23 @@ void ExclusionZoneReviewPageUITest::_importMessages()
     QCOMPARE(summary->property("text").toString(), QStringLiteral("Imported 1 zone(s) from valid.kml"));
     QCOMPARE(summary->property("wrapMode").toInt(), static_cast<int>(QTextOption::WordWrap));
     QVERIFY(!findVisibleItem(_rootItem, QStringLiteral("importErrorLabel"), 0));
+}
+
+void ExclusionZoneReviewPageUITest::_pushMessages()
+{
+    _openReviewPage();
+    QVERIFY(!QTest::currentTestFailed());
+    auto* controller = _engine->singletonInstance<ExclusionZoneController*>("QGC", "ExclusionZoneController");
+    QVERIFY(controller);
+    const QString labelName = QStringLiteral("pushResultLabel");
+    QVERIFY(!findVisibleItem(_rootItem, labelName, 0));
+
+    emit controller->pushFinished(true, QStringLiteral("The vehicle fence was verified."));
+    auto* result = findVisibleItem(_rootItem, labelName, TestTimeout::mediumMs());
+    QVERIFY(result);
+    QCOMPARE(result->property("text").toString(), QStringLiteral("Push succeeded.\nThe vehicle fence was verified."));
+
+    emit controller->pushFinished(false, QStringLiteral("The vehicle disconnected."));
+    QVERIFY(result->isVisible());
+    QCOMPARE(result->property("text").toString(), QStringLiteral("Push failed: The vehicle disconnected."));
 }
