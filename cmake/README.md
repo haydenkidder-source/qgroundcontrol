@@ -35,6 +35,7 @@ entry point for normal builds.
   findings on those with a `# cmake-lint: disable=` line in the function; no other comment is needed.
 
 `CPMPinnedGitCommit.cmake` downloads exact Git commits into commit-specific CPM cache directories.
+After a cache move, it rebuilds the FetchContent sub-build and reuses the checkout at the pinned commit.
 Set `QGC_TRACK_ARDUPILOT_PARAMS=ON` to track ArduPilot parameter metadata on `main` instead of using its pin.
 `QGC_UPDATE_TRACKED_DEPS` controls refreshes for dependencies that track a branch.
 
