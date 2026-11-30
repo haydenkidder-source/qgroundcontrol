@@ -85,6 +85,7 @@ endif()
 file(WRITE "${_work}/gitconfig" "[url \"${_file_url}\"]\n    insteadOf = https://github.com/test/repo.git\n")
 set(ENV{GIT_CONFIG_GLOBAL} "${_work}/gitconfig")
 set(ENV{GIT_CONFIG_NOSYSTEM} 1)
+set(ENV{GIT_ALLOW_PROTOCOL} file)
 file(
     WRITE "${_work}/project/CMakeLists.txt"
     [=[
@@ -120,7 +121,7 @@ foreach(_invalid_commit IN ITEMS "${_short_commit}" "${_long_commit}" "${_hex_pr
     )
 endforeach()
 
-foreach(_case IN ITEMS first second reuse)
+foreach(_case IN ITEMS first second)
     if(_case STREQUAL "second")
         set(_commit "${_second}")
     else()
@@ -182,8 +183,41 @@ file(READ "${_work}/build-second/source.txt" _second_source)
 if(_first_source STREQUAL _second_source)
     message(FATAL_ERROR "Different commits share source directory: ${_first_source}")
 endif()
-file(READ "${_work}/build-reuse/source.txt" _reuse_source)
-if(NOT _first_source STREQUAL _reuse_source)
-    message(FATAL_ERROR "Same commit did not reuse source directory: ${_first_source} vs ${_reuse_source}")
-endif()
+
+file(RENAME "${_work}/repo" "${_work}/offline-repo")
+cmake_path(GET _first_source PARENT_PATH _cache_dir)
+set(_subbuild "${_cache_dir}/example-subbuild")
+set(_subbuild_cache "${_subbuild}/CMakeCache.txt")
+set(_marker "${_subbuild}/reuse-marker")
+file(WRITE "${_marker}" "")
+foreach(_case IN ITEMS unmoved moved)
+    if(_case STREQUAL "moved")
+        file(READ "${_subbuild_cache}" _cache_contents)
+        string(
+            REGEX REPLACE "CMAKE_CACHEFILE_DIR:INTERNAL=[^\r\n]+" "CMAKE_CACHEFILE_DIR:INTERNAL=${_work}/old-subbuild"
+                          _cache_contents "${_cache_contents}"
+        )
+        file(WRITE "${_subbuild_cache}" "${_cache_contents}")
+    endif()
+    run_checked(
+        "${CMAKE_COMMAND}"
+        -S
+        "${_work}/project"
+        -B
+        "${_work}/build-${_case}"
+        "-DMODULE_DIR=${QGC_MODULE_DIR}/modules"
+        "-DCPM_SOURCE_CACHE=${_work}/cache"
+        "-DCOMMIT=${_first}"
+    )
+    file(READ "${_work}/build-${_case}/source.txt" _reuse_source)
+    if(NOT _first_source STREQUAL _reuse_source)
+        message(FATAL_ERROR "Same commit did not reuse source directory: ${_first_source} vs ${_reuse_source}")
+    endif()
+    if(_case STREQUAL "unmoved" AND NOT EXISTS "${_marker}")
+        message(FATAL_ERROR "Unmoved cache did not keep its sub-build")
+    elseif(_case STREQUAL "moved" AND (EXISTS "${_marker}" OR NOT EXISTS "${_subbuild_cache}"))
+        message(FATAL_ERROR "Moved cache did not rebuild its sub-build")
+    endif()
+    message(STATUS "Pinned checkout reused offline with ${_case} cache")
+endforeach()
 file(REMOVE_RECURSE "${_work}")
