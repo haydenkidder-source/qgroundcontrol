@@ -3,11 +3,14 @@
 #include <cmath>
 #include <cstring>
 
+#include <QtCore/QPointer>
+
 #include "AppMessages.h"
 #include "Gimbal.h"
 #include "GimbalControllerSettings.h"
 #include "MAVLinkLib.h"
 #include "MAVLinkProtocol.h"
+#include "MavCommandQueue.h"
 #include "ParameterManager.h"
 #include "QGCCameraManager.h"
 #include "QGCLoggingCategory.h"
@@ -179,6 +182,7 @@ void GimbalController::_handleGimbalManagerStatus(const mavlink_message_t &messa
     }
 
     gimbal->_receivedGimbalManagerStatus = true;
+    gimbal->_statusRequest.pending = false;
 
     const bool haveControl =
         (status.primary_control_sysid == MAVLinkProtocol::instance()->getSystemId()) &&
@@ -295,6 +299,7 @@ void GimbalController::_handleGimbalDeviceAttitudeStatus(const mavlink_message_t
     }
 
     gimbal->_receivedGimbalDeviceAttitudeStatus = true;
+    gimbal->_attitudeRequest.pending = false;
 
     _checkComplete(*gimbal, pairId);
 }
@@ -395,6 +400,36 @@ void GimbalController::_requestDeviceInformationResultHandler(
     }
 }
 
+void GimbalController::_requestGimbalInterval(Gimbal& gimbal, int compId, int messageId, float intervalUs,
+                                              Gimbal::IntervalRequest Gimbal::* request)
+{
+    (gimbal.*request).pending = true;
+    _vehicle->_mavCmdQueue->setMessageInterval(
+        compId, messageId, intervalUs, false,
+        [gimbal = QPointer(&gimbal), request](const mavlink_command_ack_t& ack,
+                                              VehicleTypes::MavCmdResultFailureCode_t failureCode, bool sent) {
+            if (!gimbal) {
+                return;
+            }
+            auto& state = gimbal.data()->*request;
+            // Discovery can receive the stream message before the command finishes.
+            if (!state.pending) {
+                return;
+            }
+            state.pending = false;
+
+            if (!sent || (failureCode != VehicleTypes::MavCmdResultCommandResultOnly &&
+                          failureCode != VehicleTypes::MavCmdResultFailureNoResponseToCommand)) {
+                return;
+            }
+            if (ack.result == MAV_RESULT_ACCEPTED) {
+                state.accepted = true;
+            } else if (state.retries > 0) {
+                --state.retries;
+            }
+        });
+}
+
 void GimbalController::_checkComplete(Gimbal &gimbal, GimbalPairId pairId)
 {
     if (gimbal._isComplete) {
@@ -410,22 +445,20 @@ void GimbalController::_checkComplete(Gimbal &gimbal, GimbalPairId pairId)
     // Limit the rate of set message interval requests, per gimbal
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const int statusRequestSpacingMs = QGC::runningUnitTests() ? kTestStatusRequestSpacingMs : kStatusRequestSpacingMs;
-    if (!gimbal._receivedGimbalManagerStatus && (gimbal._requestStatusRetries > 0) &&
+    if (!gimbal._receivedGimbalManagerStatus && gimbal._statusRequest.canRequest() &&
         (now - gimbal._lastStatusRequestMs > statusRequestSpacingMs)) {
         gimbal._lastStatusRequestMs = now;
-        _vehicle->sendMavCommand(pairId.managerCompid,
-                                 MAV_CMD_SET_MESSAGE_INTERVAL,
-                                 false /* no error */,
-                                 MAVLINK_MSG_ID_GIMBAL_MANAGER_STATUS,
-                                 (gimbal._requestStatusRetries > 2) ? 0 : 5000000); // request default rate, if we don't succeed, last attempt is fixed 0.2 Hz instead
-        --gimbal._requestStatusRetries;
+        const bool useDefaultRate = gimbal._statusRequest.retries > 2;
         qCDebug(GimbalControllerLog) << "attempt to set GIMBAL_MANAGER_STATUS message at"
-                           << (gimbal._requestStatusRetries > 2 ? "default rate" : "0.2 Hz") << "interval for device:"
-                           << gimbal.deviceId()->rawValue().toUInt() << "manager compID:" << pairId.managerCompid
-                           << ", retries remaining:" << gimbal._requestStatusRetries;
+                                     << (useDefaultRate ? "default rate" : "0.2 Hz")
+                                     << "interval for device:" << gimbal.deviceId()->rawValue().toUInt()
+                                     << "manager compID:" << pairId.managerCompid
+                                     << ", retries remaining:" << gimbal._statusRequest.retries;
+        _requestGimbalInterval(gimbal, pairId.managerCompid, MAVLINK_MSG_ID_GIMBAL_MANAGER_STATUS,
+                               useDefaultRate ? 0.f : 5000000.f, &Gimbal::_statusRequest);
     }
 
-    if (!gimbal._receivedGimbalDeviceAttitudeStatus && (gimbal._requestAttitudeRetries > 0) &&
+    if (!gimbal._receivedGimbalDeviceAttitudeStatus && gimbal._attitudeRequest.canRequest() &&
         gimbal._receivedGimbalManagerInformation && (pairId.deviceId != 0)) {
         // We request the attitude directly from the gimbal device component.
         // We can only do that once we have received the gimbal manager information
@@ -435,13 +468,8 @@ void GimbalController::_checkComplete(Gimbal &gimbal, GimbalPairId pairId)
         if (gimbalDeviceCompid <= 6) {
             gimbalDeviceCompid = pairId.managerCompid;
         }
-        _vehicle->sendMavCommand(gimbalDeviceCompid,
-                                 MAV_CMD_SET_MESSAGE_INTERVAL,
-                                 false /* no error */,
-                                 MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS,
-                                 0 /* request default rate */);
-
-        --gimbal._requestAttitudeRetries;
+        _requestGimbalInterval(gimbal, gimbalDeviceCompid, MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS, 0.f,
+                               &Gimbal::_attitudeRequest);
     }
 
     if (!gimbal._receivedGimbalManagerInformation || !gimbal._receivedGimbalManagerStatus || !gimbal._receivedGimbalDeviceAttitudeStatus) {

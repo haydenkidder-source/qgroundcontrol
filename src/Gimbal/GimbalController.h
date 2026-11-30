@@ -112,6 +112,8 @@ private:
     void _handleGimbalDeviceAttitudeStatus(const mavlink_message_t &message);
     void _handleGimbalDeviceInformation(const mavlink_message_t& message);
     void _checkComplete(Gimbal &gimbal, GimbalPairId pairId);
+    void _requestGimbalInterval(Gimbal& gimbal, int compId, int messageId, float intervalUs,
+                                Gimbal::IntervalRequest Gimbal::* request);
     bool _tryGetGimbalControl();
     bool _yawInVehicleFrame(uint32_t flags);
     static bool _gcsSystemIdSupportsGimbalControl();

@@ -26,6 +26,9 @@ class Gimbal : public FactGroup
     Q_PROPERTY(bool     supportsYawLock         READ supportsYawLock            NOTIFY capabilityFlagsChanged)
 
     friend class GimbalController;
+#ifdef QGC_UNITTEST_BUILD
+    friend class GimbalControllerDiscoveryTest;
+#endif
 
 public:
     Gimbal(GimbalController *parent);
@@ -88,11 +91,20 @@ signals:
     void deviceNameChanged();
 
 private:
+    struct IntervalRequest
+    {
+        bool canRequest() const { return retries > 0 && !pending && !accepted; }
+
+        unsigned retries;
+        bool pending = false;
+        bool accepted = false;
+    };
+
     void _initFacts();
 
     unsigned _requestInformationRetries = 3;
-    unsigned _requestStatusRetries = 6;
-    unsigned _requestAttitudeRetries = 3;
+    IntervalRequest _statusRequest{6};
+    IntervalRequest _attitudeRequest{3};
     qint64 _lastStatusRequestMs = 0;
     bool _receivedGimbalManagerInformation = false;
     bool _receivedGimbalManagerStatus = false;
