@@ -7,6 +7,8 @@ class FirmwareUpgradeControllerTest : public UnitTest
     Q_OBJECT
 
 private slots:
+    void _flashFirmwareUrlRejectsEmptyFilename_data();
+    void _flashFirmwareUrlRejectsEmptyFilename();
     void _manifestCompleteErrorClearsDownloadingState();
     void _manifestCompleteBadJsonClearsDownloadingState();
     void _manifestCompleteValidJsonPopulatesManifestInfo();
