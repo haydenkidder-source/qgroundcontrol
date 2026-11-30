@@ -130,7 +130,7 @@ void VehicleRoleController::_watchLinkConfiguration(LinkConfiguration* config)
 {
     if (config) {
         connect(config, &LinkConfiguration::nameChanged, this,
-                [this, previousName = config->name()](QString name) mutable {
+                [this, previousName = config->name()](const QString& name) mutable {
                     if (previousName != name) {
                         _linkConfigurationRenamed(std::exchange(previousName, name), name);
                     }

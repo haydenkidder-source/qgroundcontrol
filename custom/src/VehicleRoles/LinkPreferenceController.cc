@@ -1,5 +1,7 @@
 #include "LinkPreferenceController.h"
 
+#include <utility>
+
 #include <QtCore/QCoreApplication>
 
 #include "GeoFenceManager.h"
@@ -44,7 +46,7 @@ LinkPreferenceController::LinkPreferenceController(VehicleRoleController* roles)
     connect(roles, &VehicleRoleController::linkConfigurationRenamed, this,
             [this](const QString& oldName, const QString& newName, bool unambiguous) {
                 if (unambiguous) {
-                    for (auto* state : _states) {
+                    for (auto* state : std::as_const(_states)) {
                         state->policy.renameLink(oldName, newName);
                     }
                 }
