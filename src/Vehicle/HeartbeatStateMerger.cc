@@ -1,6 +1,7 @@
 #include "HeartbeatStateMerger.h"
 
 #include <algorithm>
+#include <cstdint>
 
 bool HeartbeatStateMerger::accept(const void* link, uint8_t baseMode, uint32_t customMode, qint64 nowMs)
 {
@@ -8,7 +9,7 @@ bool HeartbeatStateMerger::accept(const void* link, uint8_t baseMode, uint32_t c
         _replacedStates.pop_front();
     }
 
-    const State state{baseMode, customMode};
+    const State state{.baseMode = baseMode, .customMode = customMode};
     if (_appliedState) {
         if (state == *_appliedState) {
             return true;
@@ -19,10 +20,10 @@ bool HeartbeatStateMerger::accept(const void* link, uint8_t baseMode, uint32_t c
             return false;
         }
 
-        if (_replacedStates.size() == MAX_REPLACED_STATES) {
+        if (_replacedStates.size() == kMaxReplacedStates) {
             _replacedStates.pop_front();
         }
-        _replacedStates.push_back({*_appliedState, nowMs});
+        _replacedStates.push_back({.state = *_appliedState, .replacedAtMs = nowMs});
     }
 
     _appliedState = state;

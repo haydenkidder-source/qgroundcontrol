@@ -30,7 +30,7 @@ private:
         qint64 replacedAtMs;
     };
 
-    static constexpr std::size_t MAX_REPLACED_STATES = 8;
+    static constexpr std::size_t kMaxReplacedStates = 8;
 
     std::optional<State> _appliedState;
     const void* _sourceLink = nullptr;
