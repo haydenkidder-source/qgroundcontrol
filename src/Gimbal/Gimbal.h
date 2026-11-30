@@ -93,9 +93,9 @@ signals:
 private:
     struct IntervalRequest
     {
-        bool canRequest() const { return retries > 0 && !pending && !accepted; }
+        [[nodiscard]] bool canRequest() const { return retries > 0 && !pending && !accepted; }
 
-        unsigned retries;
+        unsigned retries = 0;
         bool pending = false;
         bool accepted = false;
     };
@@ -103,8 +103,8 @@ private:
     void _initFacts();
 
     unsigned _requestInformationRetries = 3;
-    IntervalRequest _statusRequest{6};
-    IntervalRequest _attitudeRequest{3};
+    IntervalRequest _statusRequest{.retries = 6};
+    IntervalRequest _attitudeRequest{.retries = 3};
     qint64 _lastStatusRequestMs = 0;
     bool _receivedGimbalManagerInformation = false;
     bool _receivedGimbalManagerStatus = false;

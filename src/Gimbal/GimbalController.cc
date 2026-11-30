@@ -455,7 +455,7 @@ void GimbalController::_checkComplete(Gimbal &gimbal, GimbalPairId pairId)
                                      << "manager compID:" << pairId.managerCompid
                                      << ", retries remaining:" << gimbal._statusRequest.retries;
         _requestGimbalInterval(gimbal, pairId.managerCompid, MAVLINK_MSG_ID_GIMBAL_MANAGER_STATUS,
-                               useDefaultRate ? 0.f : 5000000.f, &Gimbal::_statusRequest);
+                               useDefaultRate ? 0.F : 5000000.F, &Gimbal::_statusRequest);
     }
 
     if (!gimbal._receivedGimbalDeviceAttitudeStatus && gimbal._attitudeRequest.canRequest() &&
@@ -468,7 +468,7 @@ void GimbalController::_checkComplete(Gimbal &gimbal, GimbalPairId pairId)
         if (gimbalDeviceCompid <= 6) {
             gimbalDeviceCompid = pairId.managerCompid;
         }
-        _requestGimbalInterval(gimbal, gimbalDeviceCompid, MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS, 0.f,
+        _requestGimbalInterval(gimbal, gimbalDeviceCompid, MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS, 0.F,
                                &Gimbal::_attitudeRequest);
     }
 
