@@ -24,6 +24,8 @@ target_sources(
         GenericFirmwareCommandFallbackTest.h
         GuidedModeROITest.cc
         GuidedModeROITest.h
+        HeartbeatStateMergerTest.cc
+        HeartbeatStateMergerTest.h
         InitialConnectTest.cc
         InitialConnectTest.h
         InitialConnectPeripheralStartupTest.cc
@@ -104,6 +106,7 @@ endif()
 add_qgc_test(GenericFirmwareCommandFallbackTest LABELS Integration Vehicle)
 add_qgc_test(GuidedModeROITest LABELS Integration Vehicle)
 add_qgc_test(GuidedModeROIAPMTest LABELS Integration Vehicle)
+add_qgc_test(HeartbeatStateMergerTest LABELS Unit Vehicle)
 add_qgc_test(InitialConnectTest LABELS Integration Vehicle)
 add_qgc_test(InitialConnectPeripheralStartupTest LABELS Integration Vehicle)
 add_qgc_test(MAVLinkLogManagerTest LABELS Integration Vehicle)

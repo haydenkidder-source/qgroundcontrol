@@ -120,6 +120,10 @@ permutation is identified without re-running the whole method. See
 `Utilities/Compression/QGCCompressionTest.cc` (`_testFormatDetection`,
 `_testDetectFormatFromMagicBytes`) for the canonical shape.
 
+`HeartbeatStateMergerTest` (`Unit`, `Vehicle`) uses injected arrival times to check the merge rule and replay
+three field-log windows. `VehicleLinkManagerTest` (`Integration`, `Vehicle`) exercises heartbeat state and
+link liveness through MockLink and MAVLinkProtocol.
+
 ### Register in CMakeLists.txt
 
 Add test sources to the `QGCUnitTests` object library. The application executable links it and runs

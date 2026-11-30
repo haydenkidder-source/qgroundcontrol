@@ -18,6 +18,8 @@ private slots:
     void _linkLiveness();
     void _linkAttachment_data();
     void _linkAttachment();
+    void _heartbeatStateMerge_data();
+    void _heartbeatStateMerge();
     void _connectionRemovedTest();
     void _highLatencyLinkTest();
 
