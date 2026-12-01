@@ -6,6 +6,7 @@
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
+#include "FirmwarePlugin.h"
 #include "LinkManager.h"
 #include "MAVLinkLib.h"
 #include "MAVLinkProtocol.h"
@@ -15,6 +16,18 @@
 #include "UnitTest.h"
 #include "Vehicle.h"
 #include "VehicleLinkManager.h"
+
+namespace {
+
+enum class HeartbeatMergeCase
+{
+    FlightMode,
+    Armed,
+    Liveness,
+    SingleLink,
+};
+
+}  // namespace
 
 void VehicleLinkManagerTest::_simpleLinkTest()
 {
@@ -426,6 +439,131 @@ void VehicleLinkManagerTest::_linkAttachment()
     QVERIFY(manager->containsLink(secondaryLink.get()));
     QCOMPARE(linkNamesChanged.count(), 1);
     QCOMPARE(MultiVehicleManager::instance()->vehicles()->count(), 1);
+}
+
+void VehicleLinkManagerTest::_heartbeatStateMerge_data()
+{
+    QTest::addColumn<HeartbeatMergeCase>("testCase");
+    QTest::newRow("flight-mode") << HeartbeatMergeCase::FlightMode;
+    QTest::newRow("armed") << HeartbeatMergeCase::Armed;
+    QTest::newRow("stale-heartbeat-liveness") << HeartbeatMergeCase::Liveness;
+    QTest::newRow("single-link-revert") << HeartbeatMergeCase::SingleLink;
+}
+
+void VehicleLinkManagerTest::_heartbeatStateMerge()
+{
+    QFETCH(HeartbeatMergeCase, testCase);
+
+    SharedLinkConfigurationPtr primaryConfig;
+    SharedLinkInterfacePtr primaryLink;
+    _startMockLink(1, false /*highLatency*/, false /*incrementVehicleId*/, primaryConfig, primaryLink);
+    MockLink* const primaryMock = qobject_cast<MockLink*>(primaryLink.get());
+    QVERIFY(primaryMock);
+
+    Vehicle* const vehicle = waitForVehicleConnect(TestTimeout::shortMs());
+    QVERIFY(vehicle);
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle->isInitialConnectComplete(), TestTimeout::mediumMs());
+    VehicleLinkManager* const manager = vehicle->vehicleLinkManager();
+    QVERIFY(manager);
+    QCOMPARE(manager->primaryLink().lock().get(), primaryLink.get());
+
+    SharedLinkConfigurationPtr secondaryConfig;
+    SharedLinkInterfacePtr secondaryLink;
+    if (testCase != HeartbeatMergeCase::SingleLink) {
+        _startMockLink(2, false /*highLatency*/, false /*incrementVehicleId*/, secondaryConfig, secondaryLink,
+                       true /*startWithCommLost*/);
+        QVERIFY(secondaryLink);
+        QVERIFY(!manager->containsLink(secondaryLink.get()));
+    }
+
+    struct Mode
+    {
+        uint8_t base = 0;
+        uint32_t custom = 0;
+    };
+
+    const QStringList flightModes = vehicle->flightModes();
+    QVERIFY(flightModes.size() >= 2);
+    const bool armedChange = testCase == HeartbeatMergeCase::Armed;
+    const QString oldFlightMode = flightModes.at(0);
+    const QString newFlightMode = flightModes.at(armedChange ? 0 : 1);
+    FirmwarePlugin* const plugin = vehicle->firmwarePlugin();
+    QVERIFY(plugin);
+    Mode oldMode;
+    Mode newMode;
+    QVERIFY(plugin->setFlightMode(oldFlightMode, &oldMode.base, &oldMode.custom));
+    QVERIFY(plugin->setFlightMode(newFlightMode, &newMode.base, &newMode.custom));
+    if (armedChange) {
+        newMode.base |= MAV_MODE_FLAG_SAFETY_ARMED;
+    }
+
+    primaryMock->setCommLost(true);
+    mavlink_status_t primaryPackStatus{};
+    mavlink_status_t secondaryPackStatus{};
+    const auto sendHeartbeat = [&](LinkInterface* link, mavlink_status_t& status, const Mode& mode) {
+        mavlink_message_t message{};
+        (void) mavlink_msg_heartbeat_pack_status(vehicle->id(), MAV_COMP_ID_AUTOPILOT1, &status, &message,
+                                                 vehicle->vehicleType(), vehicle->firmwareType(), mode.base,
+                                                 mode.custom, MAV_STATE_STANDBY);
+        _receiveMessage(link, message);
+    };
+
+    sendHeartbeat(primaryLink.get(), primaryPackStatus, oldMode);
+    QCOMPARE(vehicle->flightMode(), oldFlightMode);
+    QVERIFY(!vehicle->armed());
+    QSignalSpy flightModeChanged(vehicle, &Vehicle::flightModeChanged);
+    QSignalSpy armedChanged(vehicle, &Vehicle::armedChanged);
+
+    sendHeartbeat(primaryLink.get(), primaryPackStatus, newMode);
+    QCOMPARE(vehicle->flightMode(), newFlightMode);
+    QCOMPARE(vehicle->armed(), armedChange);
+    QCOMPARE(flightModeChanged.count(), armedChange ? 0 : 1);
+    QCOMPARE(armedChanged.count(), armedChange ? 1 : 0);
+
+    if (testCase == HeartbeatMergeCase::SingleLink) {
+        sendHeartbeat(primaryLink.get(), primaryPackStatus, oldMode);
+        QCOMPARE(vehicle->flightMode(), oldFlightMode);
+        QCOMPARE(flightModeChanged.count(), 2);
+        QCOMPARE(manager->linkNames(), QStringList{primaryConfig->name()});
+        return;
+    }
+
+    sendHeartbeat(secondaryLink.get(), secondaryPackStatus, oldMode);
+    QCOMPARE(vehicle->flightMode(), newFlightMode);
+    QCOMPARE(vehicle->armed(), armedChange);
+    QCOMPARE(flightModeChanged.count(), armedChange ? 0 : 1);
+    QCOMPARE(armedChanged.count(), armedChange ? 1 : 0);
+
+    if (testCase == HeartbeatMergeCase::Liveness) {
+        QVERIFY(manager->containsLink(secondaryLink.get()));
+        QCOMPARE(manager->linkStatuses(), (QStringList{QString(), QString()}));
+
+        QTimer primaryHeartbeats;
+        connect(&primaryHeartbeats, &QTimer::timeout, this,
+                [&] { sendHeartbeat(primaryLink.get(), primaryPackStatus, newMode); });
+        primaryHeartbeats.start(VehicleLinkManager::kTestCommLostCheckTimeoutMs / 2);
+        QTRY_VERIFY_WITH_TIMEOUT(!manager->linkStatuses().value(1).isEmpty(),
+                                 VehicleLinkManager::kTestCommLostDetectionTimeoutMs);
+
+        // Start another skew window so the recovery heartbeat is stale regardless of the liveness wait.
+        sendHeartbeat(primaryLink.get(), primaryPackStatus, oldMode);
+        sendHeartbeat(primaryLink.get(), primaryPackStatus, newMode);
+        flightModeChanged.clear();
+        sendHeartbeat(secondaryLink.get(), secondaryPackStatus, oldMode);
+        QCOMPARE(vehicle->flightMode(), newFlightMode);
+        QCOMPARE(flightModeChanged.count(), 0);
+        QVERIFY(manager->containsLink(secondaryLink.get()));
+        QCOMPARE(manager->linkStatuses(), (QStringList{QString(), QString()}));
+        QSignalSpy linkStatusesChanged(manager, &VehicleLinkManager::linkStatusesChanged);
+        QVERIFY_NO_SIGNAL_WAIT(linkStatusesChanged, 2 * VehicleLinkManager::kTestCommLostCheckTimeoutMs);
+        return;
+    }
+
+    sendHeartbeat(secondaryLink.get(), secondaryPackStatus, newMode);
+    QCOMPARE(vehicle->flightMode(), newFlightMode);
+    QCOMPARE(vehicle->armed(), armedChange);
+    QCOMPARE(flightModeChanged.count(), armedChange ? 0 : 1);
+    QCOMPARE(armedChanged.count(), armedChange ? 1 : 0);
 }
 
 void VehicleLinkManagerTest::_connectionRemovedTest()
