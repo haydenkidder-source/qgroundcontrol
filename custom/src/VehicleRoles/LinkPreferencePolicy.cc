@@ -108,35 +108,37 @@ void LinkPreferencePolicy::observe(const Input& input, qint64 now)
 LinkPreferencePolicy::Status LinkPreferencePolicy::status(const Input& input, qint64 now) const
 {
     if (input.preferredName.isEmpty()) {
-        return {Gate::Off};
+        return {.gate = Gate::Off};
     }
     if (input.configurationAmbiguous || input.linkNames.count(input.preferredName) > 1) {
-        return {Gate::Ambiguous};
+        return {.gate = Gate::Ambiguous};
     }
     if (!input.linkNames.contains(input.preferredName)) {
-        return {Gate::NotAttached};
+        return {.gate = Gate::NotAttached};
     }
     if (!preferredHealthy(input)) {
-        return {Gate::PreferredDown};
+        return {.gate = Gate::PreferredDown};
     }
     if (input.primaryName == input.preferredName) {
-        return {Gate::OnPreferred};
+        return {.gate = Gate::OnPreferred};
     }
     const qint64 hold = _failoverSeen ? _holdMs : _timing.initialSettleMs;
     const qint64 remaining = _healthySince < 0 ? hold : hold - (now - _healthySince);
     if (remaining > 0) {
-        return {Gate::Waiting, remaining, _failoverSeen && _holdMs > _timing.baseHoldMs};
+        return {.gate = Gate::Waiting,
+                .remainingMs = remaining,
+                .extendedHold = _failoverSeen && _holdMs > _timing.baseHoldMs};
     }
     if (!input.initialConnectDone) {
-        return {Gate::WaitingForConnect};
+        return {.gate = Gate::WaitingForConnect};
     }
     if (input.transferActive) {
-        return {Gate::PausedForTransfer};
+        return {.gate = Gate::PausedForTransfer};
     }
     if (_switchPending) {
-        return {Gate::Switching};
+        return {.gate = Gate::Switching};
     }
-    return {Gate::Ready};
+    return {.gate = Gate::Ready};
 }
 
 QString LinkPreferencePolicy::evaluate(const Input& input, qint64 now)
