@@ -1,5 +1,16 @@
 if(DEFINED QGC_PINNED_GIT_DOWNLOAD)
-    if(NOT EXISTS "${QGC_PINNED_GIT_SOURCE_DIR}/.git")
+    if(EXISTS "${QGC_PINNED_GIT_SOURCE_DIR}/.git")
+        execute_process(
+            COMMAND "${QGC_PINNED_GIT_EXECUTABLE}" rev-parse HEAD
+            WORKING_DIRECTORY "${QGC_PINNED_GIT_SOURCE_DIR}"
+            RESULT_VARIABLE _result
+            OUTPUT_VARIABLE _head
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(_result EQUAL 0 AND _head STREQUAL QGC_PINNED_GIT_COMMIT)
+            return()
+        endif()
+    else()
         execute_process(
             COMMAND "${QGC_PINNED_GIT_EXECUTABLE}" init
             WORKING_DIRECTORY "${QGC_PINNED_GIT_SOURCE_DIR}"
@@ -57,6 +68,26 @@ function(qgc_cpm_add_pinned_git_commit)
             GUARD FUNCTION
             TIMEOUT 300
         )
+        string(TOLOWER "${ARG_NAME}" _lower_name)
+        get_filename_component(
+            _subbuild_dir "${FETCHCONTENT_BASE_DIR}/${_lower_name}-subbuild" ABSOLUTE BASE_DIR
+            "${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        # FetchContent sub-builds record absolute paths and must be rebuilt after relocation.
+        if(EXISTS "${_subbuild_dir}/CMakeCache.txt")
+            load_cache("${_subbuild_dir}" READ_WITH_PREFIX _cached_ CMAKE_CACHEFILE_DIR)
+            if(_cached_CMAKE_CACHEFILE_DIR)
+                get_filename_component(_cached_dir "${_cached_CMAKE_CACHEFILE_DIR}" ABSOLUTE)
+                set(_current_dir "${_subbuild_dir}")
+                if(CMAKE_HOST_WIN32)
+                    string(TOLOWER "${_cached_dir}" _cached_dir)
+                    string(TOLOWER "${_current_dir}" _current_dir)
+                endif()
+                if(NOT _cached_dir STREQUAL _current_dir)
+                    file(REMOVE_RECURSE "${_subbuild_dir}")
+                endif()
+            endif()
+        endif()
     endif()
     CPMAddPackage(
         NAME "${ARG_NAME}"

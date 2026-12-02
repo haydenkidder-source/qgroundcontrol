@@ -43,6 +43,7 @@ private slots:
 
 private:
     bool _openPage();
+    bool _openCustomLinkEditor();
     VehicleRoleController* _roles() const;
     QQuickItem* _requireItem(const QString& objectName) const;
 

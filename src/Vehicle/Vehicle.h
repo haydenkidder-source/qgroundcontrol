@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -14,9 +16,7 @@
 #include <QtPositioning/QGeoCoordinate>
 #include <QtQmlIntegration/QtQmlIntegration>
 
-#include <array>
-#include <atomic>
-
+#include "HeartbeatStateMerger.h"
 #include "QGCMAVLink.h"
 #include "VehicleFactGroup.h"
 #include "VehicleTypes.h"
@@ -900,7 +900,7 @@ private:
     void _activeVehicleChanged          (Vehicle* newActiveVehicle);
     void _handlePing                    (LinkInterface* link, mavlink_message_t& message);
     void _handleHomePosition            (mavlink_message_t& message);
-    void _handleHeartbeat               (mavlink_message_t& message);
+    void _handleHeartbeat(LinkInterface* link, mavlink_message_t& message);
     void _handleCurrentMode             (mavlink_message_t& message);
     void _handleRCChannels              (mavlink_message_t& message);
     void _handleBatteryStatus           (mavlink_message_t& message);
@@ -1018,6 +1018,8 @@ private:
     VehicleSupports*                _vehicleSupports                = nullptr;
     VehicleReadiness* _readiness = nullptr;
 
+    HeartbeatStateMerger _heartbeatStateMerger;
+    QElapsedTimer _heartbeatStateTimer;
     bool    _armed = false;         ///< true: vehicle is armed
     uint8_t _base_mode = 0;     ///< base_mode from HEARTBEAT
     uint32_t _custom_mode = 0;  ///< custom_mode from HEARTBEAT

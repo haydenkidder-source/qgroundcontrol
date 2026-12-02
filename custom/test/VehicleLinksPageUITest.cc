@@ -17,6 +17,7 @@
 #include "AppSettings.h"
 #include "COPController.h"
 #include "GeoFenceManager.h"
+#include "LinkConfiguration.h"
 #include "LinkManager.h"
 #include "LinkPreferenceController.h"
 #include "MissionManager.h"
@@ -118,6 +119,16 @@ bool VehicleLinksPageUITest::_openPage()
     return clickToolSelectDropdownButton(QStringLiteral("toolbar_viewSettings")) &&
            clickButtonScrolled(QStringLiteral("settingsButton_Vehicle Links"), QStringLiteral("settings_buttonList")) &&
            findVisibleItem(_rootItem, QStringLiteral("vehicleLinksFlickable"), TestTimeout::mediumMs()) != nullptr;
+}
+
+bool VehicleLinksPageUITest::_openCustomLinkEditor()
+{
+    auto* const page = _requireItem(QStringLiteral("vehicleLinksPage"));
+    return page &&
+           QMetaObject::invokeMethod(page, "_openCreateLinkDialog", Q_ARG(QVariant, 0), Q_ARG(QVariant, 0),
+                                     Q_ARG(QVariant, QStringLiteral("Rover")),
+                                     Q_ARG(QVariant, QStringLiteral("Radio"))) &&
+           waitForDialog(QStringLiteral("New Link Configuration"));
 }
 
 void VehicleLinksPageUITest::_settingsPlacementAndAnalyzeRemoval()
@@ -564,13 +575,36 @@ void VehicleLinksPageUITest::_stockLinkEditor()
 void VehicleLinksPageUITest::_customLinkEditor_data()
 {
     QTest::addColumn<int>("savedType");
-    QTest::newRow("serial") << static_cast<int>(LinkConfiguration::TypeSerial);
-    QTest::newRow("udp") << static_cast<int>(LinkConfiguration::TypeUdp);
+    QTest::addColumn<QString>("settingsPage");
+#ifndef QGC_NO_SERIAL_LINK
+    QTest::newRow("serial") << static_cast<int>(LinkConfiguration::TypeSerial) << QStringLiteral("/SerialSettings.qml");
+#endif
+    QTest::newRow("udp") << static_cast<int>(LinkConfiguration::TypeUdp) << QStringLiteral("/UdpSettings.qml");
+    QTest::newRow("tcp") << static_cast<int>(LinkConfiguration::TypeTcp) << QStringLiteral("/TcpSettings.qml");
+    QTest::newRow("bluetooth") << static_cast<int>(LinkConfiguration::TypeBluetooth)
+                               << QStringLiteral("/BluetoothSettings.qml");
+#ifdef QT_DEBUG
+    QTest::newRow("mock") << static_cast<int>(LinkConfiguration::TypeMock) << QStringLiteral("/MockLinkSettings.qml");
+#endif
+    QTest::newRow("log-replay") << static_cast<int>(LinkConfiguration::TypeLogReplay)
+                                << QStringLiteral("/LogReplaySettings.qml");
 }
 
 void VehicleLinksPageUITest::_customLinkEditor()
 {
     QFETCH(int, savedType);
+    QFETCH(QString, settingsPage);
+
+    // Stock settings pages and the Bluetooth environment can emit these messages during normal editor use.
+    if (savedType == LinkConfiguration::TypeBluetooth) {
+        ignoreLogMessage("qt.qml.propertyCache.append", QtWarningMsg,
+                         QRegularExpression(QStringLiteral("Member palette of the object BluetoothSettings")));
+        ignoreLogMessage("default", QtWarningMsg,
+                         QRegularExpression(QStringLiteral("Cannot find a compatible running Bluez")));
+    } else if (savedType == LinkConfiguration::TypeLogReplay) {
+        ignoreLogMessage("qml", QtDebugMsg, QRegularExpression(QStringLiteral("^$")));
+    }
+
     startUI();
     QVERIFY(!QTest::currentTestFailed());
     VehicleRoleController* const roles = _roles();
@@ -587,18 +621,22 @@ void VehicleLinksPageUITest::_customLinkEditor()
     roles->addEntry(211, QStringLiteral("Rover"), QStringLiteral("Scout"), 0);
     roles->addLink(0, QStringLiteral("Radio"), QString());
     QVERIFY(_openPage());
-    QQuickItem* const page = findItem(_rootItem, QStringLiteral("vehicleLinksPage"));
-    QVERIFY(page);
-    QVERIFY(QMetaObject::invokeMethod(page, "_openCreateLinkDialog", Q_ARG(QVariant, 0), Q_ARG(QVariant, 0),
-                                      Q_ARG(QVariant, QStringLiteral("Rover")),
-                                      Q_ARG(QVariant, QStringLiteral("Radio"))));
-    QVERIFY(waitForDialog(QStringLiteral("New Link Configuration")));
+    QVERIFY(_openCustomLinkEditor());
     QQuickItem* name = findVisibleItem(_rootItem, QStringLiteral("customLinkName"));
     QQuickItem* save = findVisibleItem(_rootItem, QStringLiteral("popupDialog_acceptButton"));
     QQuickItem* type = findVisibleItem(_rootItem, QStringLiteral("customLinkType"));
     QVERIFY(name && save && type);
     QObject* dialog = name->property("dialog").value<QObject*>();
     QVERIFY(dialog);
+    const auto selectType = [&type, &dialog](int linkType) {
+        const auto* config = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
+        return config &&
+               (config->type() == linkType || QMetaObject::invokeMethod(type, "activated", Q_ARG(int, linkType)));
+    };
+    const auto settingsLoaded = [&settingsPage](const QQuickItem* loader) {
+        return loader->property("item").value<QObject*>() &&
+               loader->property("source").toUrl().path().endsWith(settingsPage);
+    };
     QVERIFY(name->setProperty("text", QStringLiteral("Editor existing")));
     QTRY_VERIFY_WITH_TIMEOUT(findVisibleItem(_rootItem, QStringLiteral("customLinkNameTaken"), 0),
                              TestTimeout::longMs());
@@ -619,13 +657,15 @@ void VehicleLinksPageUITest::_customLinkEditor()
     QVERIFY(!save->isEnabled());
     QVERIFY(QMetaObject::invokeMethod(dialog, "_accept"));
     QVERIFY(dialogVisible(QStringLiteral("New Link Configuration")));
+    QVERIFY(selectType(savedType));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsLoaded(initialLoader), TestTimeout::longMs());
     QPointer<LinkConfiguration> first = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
     QVERIFY(first);
     QSignalSpy firstDestroyed(first, &QObject::destroyed);
-    const int firstType = first->type();
+    QCOMPARE(first->type(), static_cast<LinkConfiguration::LinkType>(savedType));
     const int secondType =
-        firstType == LinkConfiguration::TypeUdp ? LinkConfiguration::TypeTcp : LinkConfiguration::TypeUdp;
-    QVERIFY(QMetaObject::invokeMethod(type, "activated", Q_ARG(int, secondType)));
+        savedType == LinkConfiguration::TypeUdp ? LinkConfiguration::TypeTcp : LinkConfiguration::TypeUdp;
+    QVERIFY(selectType(secondType));
     QTRY_VERIFY_WITH_TIMEOUT(first.isNull(), TestTimeout::shortMs());
     QCOMPARE(firstDestroyed.count(), 1);
     QPointer<LinkConfiguration> second = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
@@ -637,14 +677,14 @@ void VehicleLinksPageUITest::_customLinkEditor()
         auto* const previousController = _engine->incubationController();
         _engine->setIncubationController(&pausedIncubation);
         const auto restoreController = qScopeGuard([&] { _engine->setIncubationController(previousController); });
-        QVERIFY(QMetaObject::invokeMethod(type, "activated", Q_ARG(int, firstType)));
-        QVERIFY(initialLoader->property("item").value<QObject*>());
+        QVERIFY(selectType(savedType));
+        QVERIFY(settingsLoaded(initialLoader));
     }
     QTRY_VERIFY_WITH_TIMEOUT(second.isNull(), TestTimeout::shortMs());
     QCOMPARE(secondDestroyed.count(), 1);
     QPointer<LinkConfiguration> current = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
     QVERIFY(current);
-    QCOMPARE(current->type(), static_cast<LinkConfiguration::LinkType>(firstType));
+    QCOMPARE(current->type(), static_cast<LinkConfiguration::LinkType>(savedType));
     QSignalSpy currentDestroyed(current, &QObject::destroyed);
     auto* const configurations = manager->property("linkConfigurations").value<QmlObjectListModel*>();
     QVERIFY(configurations);
@@ -654,10 +694,7 @@ void VehicleLinksPageUITest::_customLinkEditor()
     QCOMPARE(currentDestroyed.count(), 1);
     QCOMPARE(configurations->count(), count);
 
-    QVERIFY(QMetaObject::invokeMethod(page, "_openCreateLinkDialog", Q_ARG(QVariant, 0), Q_ARG(QVariant, 0),
-                                      Q_ARG(QVariant, QStringLiteral("Rover")),
-                                      Q_ARG(QVariant, QStringLiteral("Radio"))));
-    QVERIFY(waitForDialog(QStringLiteral("New Link Configuration")));
+    QVERIFY(_openCustomLinkEditor());
     name = findVisibleItem(_rootItem, QStringLiteral("customLinkName"));
     type = findVisibleItem(_rootItem, QStringLiteral("customLinkType"));
     QQuickItem* const loader = findVisibleItem(_rootItem, QStringLiteral("customLinkSettingsLoader"));
@@ -665,20 +702,14 @@ void VehicleLinksPageUITest::_customLinkEditor()
     dialog = name->property("dialog").value<QObject*>();
     QVERIFY(dialog);
     QVERIFY(name->setProperty("text", QStringLiteral("Editor unique")));
-    auto* initial = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
-    QVERIFY(initial);
-    if (initial->type() != LinkConfiguration::TypeSerial) {
-        QVERIFY(
-            QMetaObject::invokeMethod(type, "activated", Q_ARG(int, static_cast<int>(LinkConfiguration::TypeSerial))));
-    }
+#ifndef QGC_NO_SERIAL_LINK
+    QVERIFY(selectType(LinkConfiguration::TypeSerial));
     QTRY_VERIFY_WITH_TIMEOUT(loader->property("item").value<QObject*>(), TestTimeout::longMs());
     QVERIFY(loader->property("source").toUrl().toString().endsWith(QStringLiteral("/SerialSettings.qml")));
     QVERIFY(findVisibleItem(_rootItem, QStringLiteral("serialPortCombo"), TestTimeout::longMs()));
-    if (savedType == LinkConfiguration::TypeUdp) {
-        QVERIFY(QMetaObject::invokeMethod(type, "activated", Q_ARG(int, savedType)));
-        QTRY_VERIFY_WITH_TIMEOUT(loader->property("item").value<QObject*>(), TestTimeout::longMs());
-        QVERIFY(loader->property("source").toUrl().toString().endsWith(QStringLiteral("/UdpSettings.qml")));
-    }
+#endif
+    QVERIFY(selectType(savedType));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsLoaded(loader), TestTimeout::longMs());
     save = findVisibleItem(_rootItem, QStringLiteral("popupDialog_acceptButton"));
     QVERIFY(save);
     QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(), TestTimeout::longMs());
@@ -687,10 +718,38 @@ void VehicleLinksPageUITest::_customLinkEditor()
     QVERIFY(acceptDialog());
     QTRY_VERIFY_WITH_TIMEOUT(!dialogVisible(QStringLiteral("New Link Configuration")), TestTimeout::shortMs());
     QTRY_COMPARE_WITH_TIMEOUT(configurations->count(), count + 1, TestTimeout::shortMs());
+    QVERIFY(saved);
     QCOMPARE(saved->name(), QStringLiteral("Editor unique"));
     QCOMPARE(saved->type(), static_cast<LinkConfiguration::LinkType>(savedType));
     auto* const roleLink = qobject_cast<VehicleRoleLinkEntry*>(roles->linksForSysid(211)->get(0));
     QVERIFY(roleLink);
+    QCOMPARE(roleLink->linkConfigName(), QStringLiteral("Editor unique"));
+
+    QVERIFY(_openCustomLinkEditor());
+    name = findVisibleItem(_rootItem, QStringLiteral("customLinkName"));
+    type = findVisibleItem(_rootItem, QStringLiteral("customLinkType"));
+    auto* const closingLoader = findVisibleItem(_rootItem, QStringLiteral("customLinkSettingsLoader"));
+    const QPointer<QQuickItem> page = findItem(_rootItem, QStringLiteral("vehicleLinksPage"));
+    QVERIFY(name && type && closingLoader && page);
+    dialog = name->property("dialog").value<QObject*>();
+    QVERIFY(dialog);
+    QVERIFY(selectType(savedType));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsLoaded(closingLoader), TestTimeout::longMs());
+    const QPointer<QObject> closingDialog = dialog;
+    const QPointer<QObject> closingSettings = closingLoader->property("item").value<QObject*>();
+    name->forceActiveFocus();
+    QTRY_VERIFY_WITH_TIMEOUT(name->hasActiveFocus(), TestTimeout::shortMs());
+    QVERIFY(QMetaObject::invokeMethod(name, "selectAll"));
+    QTest::keyClick(_window, 'r');
+    QCOMPARE(name->property("text").toString(), QStringLiteral("r"));
+    const auto* const draft = qvariant_cast<LinkConfiguration*>(dialog->property("editingConfig"));
+    QVERIFY(draft);
+    QCOMPARE(draft->name(), QStringLiteral("Rover Radio"));
+
+    // The modal editor blocks toolbar clicks while the field has focus.
+    QVERIFY(QMetaObject::invokeMethod(_window, "showFlyView"));
+    QTRY_VERIFY_WITH_TIMEOUT(!page && !closingDialog && !closingSettings, TestTimeout::longMs());
+    QCOMPARE(configurations->count(), count + 1);
     QCOMPARE(roleLink->linkConfigName(), QStringLiteral("Editor unique"));
 }
 

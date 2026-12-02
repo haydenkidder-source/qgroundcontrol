@@ -27,8 +27,10 @@ Gimbal::~Gimbal()
 const Gimbal &Gimbal::operator=(const Gimbal &other)
 {
     _requestInformationRetries = other._requestInformationRetries;
-    _requestStatusRetries = other._requestStatusRetries;
-    _requestAttitudeRetries = other._requestAttitudeRetries;
+    _statusRequest.retries = other._statusRequest.retries;
+    _statusRequest.accepted = other._statusRequest.accepted;
+    _attitudeRequest.retries = other._attitudeRequest.retries;
+    _attitudeRequest.accepted = other._attitudeRequest.accepted;
     _lastStatusRequestMs = other._lastStatusRequestMs;
     _receivedGimbalManagerInformation = other._receivedGimbalManagerInformation;
     _receivedGimbalManagerStatus = other._receivedGimbalManagerStatus;

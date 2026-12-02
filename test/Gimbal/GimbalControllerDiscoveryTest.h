@@ -21,7 +21,13 @@ private slots:
     void _testManagerInformationUnavailable();
     void _testInFlightRequestKeepsRetryBudget();
     void _testStatusBeforeInformation();
-    void _testStatusIntervalRetryFallback();
+    void _testIntervalRetryAfterFailure_data();
+    void _testIntervalRetryAfterFailure();
+    void _testIntervalRetryBudget_data();
+    void _testIntervalRetryBudget();
+    void _testIntervalMessageBeforeResult_data();
+    void _testIntervalMessageBeforeResult();
+    void _testIntervalResultAfterGimbalDestroyed();
     void _testDeviceInformationName();
 
 private:
@@ -29,6 +35,11 @@ private:
     /// the initial connect sequence completes.
     void _startGimbalMockLink(const std::function<void(MockConfiguration*)>& configure,
                               const std::function<void(MockLinkGimbal*)>& prepareGimbal);
+    Gimbal* _startIntervalDiscovery(bool status);
+    void _runIntervalDiscoveryPass(Gimbal& gimbal);
+    void _sendIntervalAck(MAV_RESULT result);
+    int _intervalRequestCount() const;
+    bool _intervalRequestPending() const;
 
     GimbalController* gimbalController() const;
     Gimbal* activeGimbal() const;

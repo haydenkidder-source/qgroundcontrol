@@ -116,6 +116,8 @@ Vehicle::Vehicle(LinkInterface* link, quint32 vehicleId, int defaultComponentId,
     , _orbitMapCircle(std::make_unique<QGCMapCircle>(this))
     , _vehicleFactGroup(this)
 {
+    _heartbeatStateTimer.start();
+
     connect(MultiVehicleManager::instance(), &MultiVehicleManager::activeVehicleChanged, this, &Vehicle::_activeVehicleChanged);
 
     connect(MAVLinkProtocol::instance(), &MAVLinkProtocol::messageReceived,        this, &Vehicle::_mavlinkMessageReceived);
@@ -624,7 +626,7 @@ void Vehicle::_mavlinkMessageReceived(LinkInterface* link, mavlink_message_t mes
         _handleHomePosition(message);
         break;
     case MAVLINK_MSG_ID_HEARTBEAT:
-        _handleHeartbeat(message);
+        _handleHeartbeat(link, message);
         break;
     case MAVLINK_MSG_ID_RC_CHANNELS:
         _handleRCChannels(message);
@@ -1318,7 +1320,7 @@ void Vehicle::setActuatorsMetadata([[maybe_unused]] uint8_t compid,
     _actuators->load(metadataJsonFileName, metadataJson);
 }
 
-void Vehicle::_handleHeartbeat(mavlink_message_t& message)
+void Vehicle::_handleHeartbeat(LinkInterface* link, mavlink_message_t& message)
 {
     if (message.compid != _defaultComponentId) {
         return;
@@ -1327,6 +1329,10 @@ void Vehicle::_handleHeartbeat(mavlink_message_t& message)
     mavlink_heartbeat_t heartbeat;
 
     mavlink_msg_heartbeat_decode(&message, &heartbeat);
+    if (!_heartbeatStateMerger.accept(link, heartbeat.base_mode, heartbeat.custom_mode,
+                                      _heartbeatStateTimer.elapsed())) {
+        return;
+    }
 
     bool newArmed = heartbeat.base_mode & MAV_MODE_FLAG_DECODE_POSITION_SAFETY;
 
