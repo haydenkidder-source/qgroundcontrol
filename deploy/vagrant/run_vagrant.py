@@ -32,7 +32,7 @@ HASHICORP_KEYRING = "/usr/share/keyrings/hashicorp-archive-keyring.gpg"
 HASHICORP_SOURCES = "/etc/apt/sources.list.d/hashicorp.list"
 HOST_PACKAGES = (
     "vagrant",
-    "qemu-kvm",
+    "qemu-system-x86",
     "qemu-utils",
     "libvirt-daemon-system",
     "libvirt-dev",

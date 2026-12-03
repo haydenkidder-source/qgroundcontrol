@@ -375,7 +375,9 @@ def test_install_uses_hashicorp_repo_and_shared_apt_retry(
     apt = commands[3]
     assert apt[1] == str(REPO_ROOT / "tools/ci/runner/apt_install_retry.py")
     assert apt[2:6] == ["--update", "--no-install-recommends", "--label", "Vagrant and libvirt"]
-    assert {"vagrant", "qemu-kvm", "libvirt-daemon-system", "libvirt-dev", "ruby-dev"} <= set(apt)
+    assert {"vagrant", "libvirt-daemon-system", "libvirt-dev", "ruby-dev"} <= set(apt)
+    assert "qemu-system-x86" in apt
+    assert "qemu-kvm" not in apt
     assert "ovmf" in apt
     assert commands[4:] == [
         ["sudo", "systemctl", "enable", "--now", "libvirtd"],
