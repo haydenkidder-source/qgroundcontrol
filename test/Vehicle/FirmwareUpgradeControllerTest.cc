@@ -1,11 +1,34 @@
 #include "FirmwareUpgradeControllerTest.h"
 
 #include <QtCore/QFile>
+#include <QtCore/QTemporaryDir>
 #include <QtCore/QTextStream>
 #include <QtTest/QSignalSpy>
 
 #include "FirmwareUpgradeController.h"
-#include <QtCore/QTemporaryDir>
+#include "QGCFileDownload.h"
+
+void FirmwareUpgradeControllerTest::_flashFirmwareUrlRejectsEmptyFilename_data()
+{
+    QTest::addColumn<QString>("firmwareUrl");
+    QTest::newRow("empty-filename") << QString();
+}
+
+void FirmwareUpgradeControllerTest::_flashFirmwareUrlRejectsEmptyFilename()
+{
+    QFETCH(QString, firmwareUrl);
+
+    FirmwareUpgradeController controller;
+    controller._bootloaderFound = true;
+    QSignalSpy errorSpy(&controller, &FirmwareUpgradeController::error);
+    QVERIFY(errorSpy.isValid());
+    const auto downloaderCount = controller.findChildren<QGCFileDownload*>(Qt::FindDirectChildrenOnly).size();
+
+    controller.flashFirmwareUrl(firmwareUrl);
+
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(controller.findChildren<QGCFileDownload*>(Qt::FindDirectChildrenOnly).size(), downloaderCount);
+}
 
 void FirmwareUpgradeControllerTest::_manifestCompleteErrorClearsDownloadingState()
 {
