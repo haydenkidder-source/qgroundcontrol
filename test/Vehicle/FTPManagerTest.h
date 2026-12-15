@@ -45,7 +45,8 @@ private slots:
     void _testReadChunkSizeShrinksWhenRadioDetectedMidDownload();
     void _testFillMissingBlockSurvivesRepeatedTimeouts();
     void _testFillMissingBlockGivesUpBeyondRetryBudget();
-    void _testDownloadExplicitFileNameIsBasename();
+    void _testDownloadLocalNameIsBasename_data();
+    void _testDownloadLocalNameIsBasename();
     void _testDownloadRejectsMissingDestination();
 
     // Overrides from UnitTest

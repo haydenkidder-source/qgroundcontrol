@@ -1,14 +1,17 @@
 #include "RequestMetaDataTypeStateMachine.h"
+
+#include "CompInfoGeneral.h"
+#include "ComponentInformationCache.h"
 #include "ComponentInformationManager.h"
 #include "ComponentInformationTranslation.h"
-#include "ComponentInformationCache.h"
+#include "FTPManager.h"
+#include "QGCCachedFileDownload.h"
+#include "QGCCompression.h"
+#include "QGCLoggingCategory.h"
+#include "QGCMAVLink.h"
+#include "QGCNetworkHelper.h"
 #include "Vehicle.h"
 #include "VehicleLinkManager.h"
-#include "FTPManager.h"
-#include "QGCCompression.h"
-#include "CompInfoGeneral.h"
-#include "QGCCachedFileDownload.h"
-#include "QGCLoggingCategory.h"
 
 // State types included via QGCStateMachine.h in header
 
@@ -271,7 +274,7 @@ void RequestMetaDataTypeStateMachine::_handleCompMetadataResult(MAV_RESULT resul
     if (result == MAV_RESULT_ACCEPTED) {
         mavlink_component_metadata_t componentMetadata;
         mavlink_msg_component_metadata_decode(&message, &componentMetadata);
-        _compInfo->setUriMetaData(componentMetadata.uri, componentMetadata.file_crc);
+        _compInfo->setUriMetaData(QGCMAVLink::boundedStringField(componentMetadata.uri), componentMetadata.file_crc);
     }
     // else: try deprecated COMPONENT_INFORMATION in next state
 
@@ -313,7 +316,8 @@ void RequestMetaDataTypeStateMachine::_handleCompInfoResult(MAV_RESULT result, V
     if (result == MAV_RESULT_ACCEPTED) {
         mavlink_component_information_t componentInformation;
         mavlink_msg_component_information_decode(&message, &componentInformation);
-        _compInfo->setUriMetaData(componentInformation.general_metadata_uri, componentInformation.general_metadata_file_crc);
+        _compInfo->setUriMetaData(QGCMAVLink::boundedStringField(componentInformation.general_metadata_uri),
+                                  componentInformation.general_metadata_file_crc);
     } else {
         switch (failureCode) {
         case Vehicle::RequestMessageFailureCommandError:
@@ -439,8 +443,9 @@ void RequestMetaDataTypeStateMachine::_completeRequest()
                                                     << sourceLabel << _metadataUri;
         }
     } else {
-        const QString failureMsg = QStringLiteral("%1 : failed to load metadata (primary and fallback) %2")
-                .arg(typeToString(), _metadataUri.isEmpty() ? _compInfo->uriMetaData() : _metadataUri);
+        const QString failureMsg =
+            QStringLiteral("%1 : failed to load metadata (primary and fallback) %2")
+                .arg(typeToString(), _uriForLogging(_metadataUri.isEmpty() ? _compInfo->uriMetaData() : _metadataUri));
         if (_compInfo->vehicle->apmFirmware()) {
             // ArduPilot doesn't support the component metadata protocol, so failure is expected
             qCDebug(RequestMetaDataTypeStateMachineLog).noquote() << failureMsg;
@@ -479,6 +484,14 @@ void RequestMetaDataTypeStateMachine::_requestFile(const QString& cacheFileTag, 
 
     if (!_compInfo->available() || uri.isEmpty()) {
         qCDebug(RequestMetaDataTypeStateMachineLog) << typeToString() << ": metadata not available, skipping download";
+        completeCurrentState();
+        return;
+    }
+
+    // The URI comes from the vehicle, and QGCFileDownload reads anything that is not an HTTP URL as a local file
+    if (!_uriIsMAVLinkFTP(uri) && !QGCNetworkHelper::isValidHttpUrl(uri)) {
+        qCWarning(RequestMetaDataTypeStateMachineLog)
+            << typeToString() << ": unsupported or malformed URI, skipping download" << _uriForLogging(uri);
         completeCurrentState();
         return;
     }
@@ -609,6 +622,12 @@ void RequestMetaDataTypeStateMachine::_ftpDownloadProgress(float progress)
         qCDebug(RequestMetaDataTypeStateMachineLog) << "Slow download, aborting. Total time (s):" << totalDownloadTime;
         _compInfo->vehicle->ftpManager()->cancelDownload();
     }
+}
+
+QString RequestMetaDataTypeStateMachine::_uriForLogging(const QString& uri)
+{
+    // A MAVLink FTP URI has no credentials to hide, and is not a URL that the redaction can parse
+    return _uriIsMAVLinkFTP(uri) ? uri : QGCNetworkHelper::redactedUrlForLogging(uri);
 }
 
 void RequestMetaDataTypeStateMachine::_httpDownloadComplete(bool success, const QString& localFile, const QString& errorMsg, bool fromCache)
