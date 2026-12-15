@@ -1,17 +1,20 @@
 #include "FTPManager.h"
-#include "MAVLinkProtocol.h"
+
+#include <cerrno>
+#include <iterator>
+#include <limits>
+
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+
 #include "AppMessages.h"
+#include "MAVLinkProtocol.h"
+#include "QGCFileHelper.h"
 #include "QGCLoggingCategory.h"
 #include "Vehicle.h"
 #include "VehicleLinkManager.h"
 #include "VehicleSigningController.h"
-
-#include <QtCore/QFile>
-#include <QtCore/QFileInfo>
-#include <QtCore/QDir>
-#include <cerrno>
-#include <iterator>
-#include <limits>
 
 QGC_LOGGING_CATEGORY(FTPManagerLog, "Vehicle.FTPManager")
 
@@ -60,23 +63,13 @@ bool FTPManager::download(uint8_t fromCompId, const QString& fromURI, const QStr
         return false;
     }
 
-    // We need to strip off the file name from the fully qualified path. We can't use the usual QDir
-    // routines because this path does not exist locally.
-    int lastDirSlashIndex;
-    for (lastDirSlashIndex=_downloadState.fullPathOnVehicle.size()-1; lastDirSlashIndex>=0; lastDirSlashIndex--) {
-        if (_downloadState.fullPathOnVehicle[lastDirSlashIndex] == '/') {
-            break;
-        }
-    }
-    lastDirSlashIndex++; // move past slash
-
-    if (fileName.isEmpty()) {
-        _downloadState.fileName = _downloadState.fullPathOnVehicle.right(_downloadState.fullPathOnVehicle.size() - lastDirSlashIndex);
-    } else {
-        // fileName can originate from the vehicle: a MAVLink-FTP ListDirectory entry is
-        // surfaced to QML and handed straight back here as the local name. Reduce it the
-        // same way the derived branch above already does, so it cannot act as a path.
-        _downloadState.fileName = QFileInfo(fileName).fileName();
+    // Both can originate from the vehicle: the URI does, and an explicit fileName is a MAVLink-FTP ListDirectory
+    // entry that is surfaced to QML and handed straight back here. Neither may act as a path.
+    const QString& localName = fileName.isEmpty() ? _downloadState.fullPathOnVehicle : fileName;
+    _downloadState.fileName = QGCFileHelper::safeFileName(localName);
+    if (_downloadState.fileName.isEmpty()) {
+        qCWarning(FTPManagerLog) << "Cannot download. Local name does not name a file:" << localName;
+        return false;
     }
 
     qCDebug(FTPManagerLog) << "_downloadState.fullPathOnVehicle:_downloadState.fileName" << _downloadState.fullPathOnVehicle << _downloadState.fileName;

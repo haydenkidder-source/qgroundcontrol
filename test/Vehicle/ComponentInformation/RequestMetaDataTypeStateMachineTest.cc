@@ -11,6 +11,7 @@
 #include <QtCore/QRegularExpression>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QStandardPaths>
+#include <QtCore/QTemporaryDir>
 #include <QtCore/QTemporaryFile>
 #include <QtCore/QUuid>
 #include <QtTest/QSignalSpy>
@@ -307,6 +308,59 @@ void RequestMetaDataTypeStateMachineTest::_slowFtpDownloadAbortsEarly()
     const qint64 maxAbortMs = TestTimeout::isCI() ? 15000 : 10000;
     QVERIFY2(elapsedMs < maxAbortMs, qPrintable(QStringLiteral("Slow download ran %1 ms before aborting").arg(elapsedMs)));
     QVERIFY(!requestMachine.inProgress());
+}
+
+void RequestMetaDataTypeStateMachineTest::_metadataUriNamingALocalFileIsNotRead_data()
+{
+    QTest::addColumn<QString>("uriForFile");
+
+    QTest::newRow("path") << "%1";
+    QTest::newRow("file URL") << "file://%1";
+    // Not a URL that can be fetched, although it has the scheme
+    QTest::newRow("malformed HTTP URL") << "http://bad host/..%1";
+    QTest::newRow("credentials are not reported") << "https://user:secret@host:99999%1";
+}
+
+// The URI comes from the vehicle, and the downloader reads anything that is neither MAVLink FTP nor HTTP as a
+// local file
+void RequestMetaDataTypeStateMachineTest::_metadataUriNamingALocalFileIsNotRead()
+{
+    QFETCH(QString, uriForFile);
+
+    auto* manager = vehicle()->compInfoManager();
+    QVERIFY(manager);
+    QVERIFY_TRUE_WAIT(!manager->inProgress(), TestTimeout::mediumMs());
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString metadataFile = directory.filePath(QStringLiteral("parameter.json"));
+    QFile file(metadataFile);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(
+        R"({"version":1,"parameters":[{"name":"LOCAL_FILE_PARAM","type":"Float","shortDesc":"From a local file"}]})");
+    file.close();
+
+    auto* param = manager->compInfoParam(MAV_COMP_ID_AUTOPILOT1);
+    QVERIFY(param);
+    // Random CRC so the file cache cannot satisfy the request
+    param->setUriMetaData(uriForFile.arg(metadataFile), QRandomGenerator::global()->generate());
+
+    const char* category = "ComponentInformation.RequestMetaDataTypeStateMachine";
+    expectLogMessage(category, QtWarningMsg, QRegularExpression("unsupported or malformed URI(?!.*secret)"));
+    expectLogMessage(category, QtWarningMsg, QRegularExpression("failed to load metadata(?!.*secret)"));
+    RequestMetaDataTypeStateMachine requestMachine(manager, this);
+    QSignalSpy completeSpy(&requestMachine, &RequestMetaDataTypeStateMachine::requestComplete);
+    QVERIFY(completeSpy.isValid());
+
+    requestMachine.request(param);
+    QVERIFY(UnitTest::waitForSignal(completeSpy, TestTimeout::mediumMs(), QStringLiteral("requestComplete")));
+    verifyExpectedLogMessage();
+    verifyExpectedLogMessage();
+
+    FactMetaData* metadata =
+        param->factMetaDataForName(QStringLiteral("LOCAL_FILE_PARAM"), FactMetaData::valueTypeFloat);
+    QVERIFY(metadata);
+    QVERIFY(metadata->shortDescription() != QStringLiteral("From a local file"));
 }
 
 UT_REGISTER_TEST(RequestMetaDataTypeStateMachineTest, TestLabel::Integration, TestLabel::Vehicle)

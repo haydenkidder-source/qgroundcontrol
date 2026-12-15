@@ -54,6 +54,7 @@ private:
     void _requestFile(const QString& cacheFileTag, bool crcValid, const QString& uri, QString& outputFileName, bool trackMetadataSource);
     QString _downloadCompleteJsonWorker(const QString& jsonFileName, bool removeOriginal = false);
     static bool _uriIsMAVLinkFTP(const QString& uri);
+    static QString _uriForLogging(const QString& uri);
 
     enum class MetadataSource {
         None,
