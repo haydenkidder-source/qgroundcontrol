@@ -449,7 +449,7 @@ protected:
                                               Vehicle* vehicle) const;
 
     /// Negates NAV_CONTROLLER_OUTPUT.alt_error, for firmware which sends current altitude minus setpoint
-    static void _negateNavControllerOutputAltError(mavlink_message_t *message);
+    static void _negateNavControllerOutputAltError(mavlink_message_t* message);
 
     /// Returns regex QString to extract version information from text
     virtual QString _versionRegex() const { return QString(); }

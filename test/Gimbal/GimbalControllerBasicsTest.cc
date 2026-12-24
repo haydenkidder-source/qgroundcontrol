@@ -289,7 +289,8 @@ void GimbalControllerBasicsTest::_testAngleCommandKeepsMeasuredPitch()
     GimbalController* const controller = gimbalController();
     Gimbal* const gimbal = activeGimbal();
     MockLinkGimbal* const mock = mockGimbal();
-    const float speed = SettingsManager::instance()->gimbalControllerSettings()->joystickButtonsSpeed()->rawValue().toFloat();
+    const float speed =
+        SettingsManager::instance()->gimbalControllerSettings()->joystickButtonsSpeed()->rawValue().toFloat();
     const auto measuredPitch = [gimbal]() { return gimbal->absolutePitch()->rawValue().toFloat(); };
 
     controller->acquireGimbalControl();
