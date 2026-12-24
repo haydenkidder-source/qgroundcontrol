@@ -449,6 +449,9 @@ class TestEnvDefaults:
 
 
 ARTIFACT_ZIP = ["gh", "api", "repos/o/r/actions/artifacts/7/zip"]
+# pytest-subprocess runs a callback in a thread and joins it for the call's timeout; if the join
+# expires first the fake reports success. The callback must always finish within this timeout.
+FAKED_TRANSFER_TIMEOUT = 30
 
 
 def test_download_artifact_zip_writes_the_archive(fp: FakeProcess, tmp_path: Path) -> None:
@@ -472,7 +475,7 @@ def test_download_artifact_zip_retries_transient_failures(
 def _time_out_after_partial_write(destination: Path) -> Callable[[FakePopen], None]:
     def time_out(_process: FakePopen) -> None:
         destination.write_bytes(b"partial")
-        raise subprocess.TimeoutExpired(ARTIFACT_ZIP, 0.01)
+        raise subprocess.TimeoutExpired(ARTIFACT_ZIP, FAKED_TRANSFER_TIMEOUT)
 
     return time_out
 
@@ -484,7 +487,7 @@ def test_download_artifact_zip_retries_a_timed_out_transfer(
     destination = tmp_path / "a.zip"
     fp.register(ARTIFACT_ZIP, callback=_time_out_after_partial_write(destination))
     fp.register(ARTIFACT_ZIP, stdout=b"zip")
-    mod.download_artifact_zip("o/r", 7, destination, timeout=0.01)
+    mod.download_artifact_zip("o/r", 7, destination, timeout=FAKED_TRANSFER_TIMEOUT)
     assert fp.call_count(ARTIFACT_ZIP) == 2
     assert destination.read_bytes() == b"zip"
 
@@ -495,8 +498,8 @@ def test_download_artifact_zip_timeouts_end_in_the_cleanup_error(
     monkeypatch.setattr("common.gh_actions.time.sleep", lambda _seconds: None)
     destination = tmp_path / "a.zip"
     fp.register(ARTIFACT_ZIP, callback=_time_out_after_partial_write(destination), occurrences=2)
-    with pytest.raises(RuntimeError, match=r"timed out after 0\.01s"):
-        mod.download_artifact_zip("o/r", 7, destination, attempts=2, timeout=0.01)
+    with pytest.raises(RuntimeError, match=rf"timed out after {FAKED_TRANSFER_TIMEOUT}s"):
+        mod.download_artifact_zip("o/r", 7, destination, attempts=2, timeout=FAKED_TRANSFER_TIMEOUT)
     assert fp.call_count(ARTIFACT_ZIP) == 2
     assert not destination.exists()
 
